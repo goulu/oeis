@@ -1,0 +1,76 @@
+name: Deploy to oeis.drgoulu.com (Infomaniak VPS)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-oeis-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to Infomaniak VPS
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://oeis.drgoulu.com
+
+    steps:
+      - name: Deploy via SSH to Infomaniak VPS
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          script_stop: true
+          envs: VPS_APP_DIR,VPS_SERVICE_NAME
+          script: |
+            set -euo pipefail
+
+            APP_DIR="${VPS_APP_DIR:-/var/www/oeis}"
+            SERVICE_NAME="${VPS_SERVICE_NAME:-oeis}"
+
+            echo "==> Déploiement dans $APP_DIR"
+            cd "$APP_DIR"
+
+            echo "==> Mise à jour du code depuis origin/main"
+            git fetch origin main
+            git checkout main
+            git pull --ff-only origin main
+
+            echo "==> Mise à jour des dépendances Python"
+            if [ -x "$APP_DIR/.venv/bin/pip" ]; then
+              "$APP_DIR/.venv/bin/pip" install --quiet -r requirements.txt
+            elif command -v pip3 >/dev/null 2>&1; then
+              pip3 install --quiet -r requirements.txt
+            fi
+
+            echo "==> Vérification du schéma SQLite (oeis.db)"
+            if [ -f "$APP_DIR/oeis.db" ] && [ -x "$APP_DIR/.venv/bin/python" ]; then
+              "$APP_DIR/.venv/bin/python" -c "import sqlite3, sys; sys.path.insert(0, 'src'); from markdown_generator import ensure_db_schema; conn = sqlite3.connect('oeis.db'); ensure_db_schema(conn); conn.close()"
+            fi
+
+            echo "==> Redémarrage du service systemd ($SERVICE_NAME)"
+            sudo systemctl restart "$SERVICE_NAME"
+            sudo systemctl is-active --quiet "$SERVICE_NAME"
+            echo "==> Service $SERVICE_NAME actif."
+        env:
+          VPS_APP_DIR: ${{ vars.VPS_APP_DIR }}
+          VPS_SERVICE_NAME: ${{ vars.VPS_SERVICE_NAME }}
+
+      - name: Health check https://oeis.drgoulu.com
+        run: |
+          for i in 1 2 3 4 5; do
+            if curl -fsS --max-time 10 https://oeis.drgoulu.com/ >/dev/null; then
+              echo "https://oeis.drgoulu.com/ est en ligne (HTTP 200)."
+              exit 0
+            fi
+            echo "Tentative $i échouée, nouvelle tentative dans 3s..."
+            sleep 3
+          done
+          echo "Échec du health check sur https://oeis.drgoulu.com/" >&2
+          exit 1
