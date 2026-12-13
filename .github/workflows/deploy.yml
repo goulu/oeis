@@ -31,7 +31,13 @@ jobs:
           script: |
             set -euo pipefail
 
-            APP_DIR="${VPS_APP_DIR:-/var/www/oeis}"
+            if [ -n "${VPS_APP_DIR:-}" ]; then
+              APP_DIR="$VPS_APP_DIR"
+            elif [ -d "/home/oeis" ]; then
+              APP_DIR="/home/oeis"
+            else
+              APP_DIR="$HOME/oeis"
+            fi
             SERVICE_NAME="${VPS_SERVICE_NAME:-oeis}"
 
             echo "==> Déploiement dans $APP_DIR"
