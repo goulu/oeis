@@ -367,6 +367,49 @@ class TestServerSequenceFlow(unittest.TestCase):
         # First tab (axiom) has no environment -> Run button is disabled
         self.assertIn('onclick="runActiveTab(this, \'A000045\')" disabled>', rendered)
 
+    def test_code_author_and_date_outside_code_box(self):
+        md = (
+            "### PROGRAMS\n"
+            "#### Maple\n"
+            "```maple\n"
+            "A051876:=n->n*(11*n - 10); seq(A051876(n), n=0..50); # _Wesley Ivan Hurt_, Feb 25 2014\n"
+            "```\n"
+            "#### Mathematica\n"
+            "```mathematica\n"
+            "Table[n (11 n - 10), {n, 0, 50}] (* _Wesley Ivan Hurt_, Feb 25 2014 *)\n"
+            "```\n"
+            "#### Other Programs\n"
+            "- **(PARI)** :\n"
+            "```pari\n"
+            "a(n)=n*(11*n-10) \\\\ _Charles R Greathouse IV_, Jul 19 2011\n"
+            "```\n"
+        )
+        rendered = render_sequence_markdown_to_html(md, "A051876", "fr")
+        # Author links and dates are rendered outside the code box (.code-tab-meta)
+        self.assertIn('href="/author/Wesley%20Ivan%20Hurt"', rendered)
+        self.assertIn("Wesley Ivan Hurt", rendered)
+        self.assertIn("Feb 25 2014", rendered)
+        self.assertIn('href="/author/Charles%20R%20Greathouse%20IV"', rendered)
+        self.assertIn("Jul 19 2011", rendered)
+        # Comments must be stripped from data-code and from inside code boxes
+        self.assertIn('data-code="A051876:=n-&gt;n*(11*n - 10); seq(A051876(n), n=0..50);"', rendered)
+        self.assertIn('data-code="Table[n (11 n - 10), {n, 0, 50}]"', rendered)
+        self.assertIn('data-code="a(n)=n*(11*n-10)"', rendered)
+        self.assertNotIn("_Wesley Ivan Hurt_", rendered)
+        self.assertNotIn("_Charles R Greathouse IV_", rendered)
+
+    def test_author_page_lists_codes_and_oeis_link(self):
+        import re
+        from src.server import author_page
+        resp = author_page("Wesley Ivan Hurt", language="fr")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.body.decode("utf-8")
+        self.assertIn("Wesley Ivan Hurt", body)
+        self.assertIn("https://oeis.org/wiki/User:Wesley_Ivan_Hurt", body)
+        self.assertIn('href="/A051876"', body)
+        plain_body = re.sub(r"<[^>]+>", "", body)
+        self.assertIn("Table[n (11 n - 10), {n, 0, 50}]", plain_body)
+
 
 if __name__ == "__main__":
     unittest.main()

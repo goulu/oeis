@@ -3,8 +3,8 @@
 -- 1. Table des utilisateurs
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    username VARCHAR(50) UNIQUE NOT NULL,
-    email VARCHAR(120) UNIQUE NOT NULL,
+    username VARCHAR(150) UNIQUE NOT NULL,
+    email VARCHAR(150) UNIQUE NOT NULL,
     password_hash VARCHAR(255) DEFAULT '',
     role VARCHAR(20) DEFAULT 'contributor', -- 'contributor', 'reviewer', 'admin'
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS implementations (
     language VARCHAR(50) DEFAULT 'python', -- 'python', 'maple', 'mathematica', 'pari', etc.
     author VARCHAR(150),
     code_date VARCHAR(50),
-    definition_code TEXT NOT NULL,         -- Code complet du programme
+    code_type VARCHAR(30),                 -- 'sequence_elements', 'nth_term'
+    definition_code TEXT NOT NULL,         -- Code complet du programme (sans les commentaires OEIS)
     iterf_code TEXT,                      -- Code source ou expression de iterf
     itemf_code TEXT,                      -- Code source ou expression de itemf
     containf_code TEXT,                   -- Code source ou expression de containf

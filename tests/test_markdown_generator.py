@@ -19,6 +19,10 @@ from src.markdown_generator import (
     sync_sequence_to_db,
     read_oeis_seq_file,
     extract_author_and_date,
+    extract_authors_from_text,
+    strip_comments_from_code,
+    classify_code_type,
+    get_or_create_author_user,
     extract_programs_from_seq_data,
 )
 
@@ -287,13 +291,45 @@ class TestMarkdownGenerator(unittest.TestCase):
         self.assertEqual(auth3, "N. J. A. Sloane")
         self.assertEqual(d3, "1991")
 
+    def test_strip_comments_and_classify_code_type(self):
+        # Mathematica: comment stripped, classified as sequence_elements
+        math_raw = "Table[Fibonacci[k], {k, 0, 50}] (* _Wesley Ivan Hurt_, Jul 11 2015 *)"
+        math_clean = strip_comments_from_code(math_raw, "mathematica")
+        self.assertEqual(math_clean, "Table[Fibonacci[k], {k, 0, 50}]")
+        self.assertEqual(classify_code_type(math_clean, "mathematica"), "sequence_elements")
+
+        # Magma: '//' stripped, '#' cardinality operator preserved
+        magma_raw = "[0] cat [#PrimeDivisors(Fibonacci(n)): n in [1..100]]; // _Vincenzo Librandi_, Jul 26 2017"
+        magma_clean = strip_comments_from_code(magma_raw, "magma")
+        self.assertEqual(magma_clean, "[0] cat [#PrimeDivisors(Fibonacci(n)): n in [1..100]];")
+        self.assertEqual(classify_code_type(magma_clean, "magma"), "sequence_elements")
+
+        # PARI: '\\' stripped, classified as nth_term
+        pari_raw = r"a(n)=omega(fibonacci(n)) \\ _Charles R Greathouse IV_, Feb 03 2014"
+        pari_clean = strip_comments_from_code(pari_raw, "pari")
+        self.assertEqual(pari_clean, "a(n)=omega(fibonacci(n))")
+        self.assertEqual(classify_code_type(pari_clean, "pari"), "nth_term")
+
+        # Haskell: '--' stripped, classified as nth_term
+        hs_raw = "a022307 n = if n == 0 then 0 else a001221 $ a000045 n\n-- _Reinhard Zumkeller_, Aug 30 2014"
+        hs_clean = strip_comments_from_code(hs_raw, "haskell")
+        self.assertEqual(hs_clean, "a022307 n = if n == 0 then 0 else a001221 $ a000045 n")
+        self.assertEqual(classify_code_type(hs_clean, "haskell"), "nth_term")
+
+        # Python: '#' inside string preserved, trailing comment stripped
+        py_raw = 'def a(n):\n    s = "# not a comment"\n    return n # _Wesley Ivan Hurt_, Jan 01 2020'
+        py_clean = strip_comments_from_code(py_raw, "python")
+        self.assertEqual(py_clean, 'def a(n):\n    s = "# not a comment"\n    return n')
+        self.assertEqual(classify_code_type(py_clean, "python"), "nth_term")
+
     def test_extract_programs_and_db_sync(self):
         sample = """%I A000045
 %S A000045 0, 1, 1, 2, 3, 5, 8
 %N A000045 Fibonacci
 %p A000045 with(combinat): fibonacci(n); # _Paul Barry_, Jan 15 2005
-%t A000045 Table[Fibonacci[n], {n, 0, 20}] (* _Harvey P. Dale_, Aug 03 2014 *)
+%t A000045 Table[Fibonacci[n], {n, 0, 20}] (* _Wesley Ivan Hurt_, Aug 03 2014 *)
 %o A000045 (Python)
+%o A000045 # From _Jaap Spies_, Jan 05 2007, updated by _Peter Luschny_, Feb 21 2023:
 %o A000045 def a(n):
 %o A000045     return fib(n)
 %o A000045 (PARI) {a(n) = fibonacci(n)}; \\\\ _Michel Marcus_, Nov 18 2013
@@ -306,31 +342,67 @@ class TestMarkdownGenerator(unittest.TestCase):
         self.assertIn("maple", prog_map)
         self.assertEqual(prog_map["maple"]["author"], "Paul Barry")
         self.assertEqual(prog_map["maple"]["code_date"], "Jan 15 2005")
+        self.assertEqual(prog_map["maple"]["code"], "with(combinat): fibonacci(n);")
+        self.assertEqual(prog_map["maple"]["code_type"], "nth_term")
 
         self.assertIn("mathematica", prog_map)
-        self.assertEqual(prog_map["mathematica"]["author"], "Harvey P. Dale")
+        self.assertEqual(prog_map["mathematica"]["author"], "Wesley Ivan Hurt")
         self.assertEqual(prog_map["mathematica"]["code_date"], "Aug 03 2014")
+        self.assertEqual(prog_map["mathematica"]["code"], "Table[Fibonacci[n], {n, 0, 20}]")
+        self.assertEqual(prog_map["mathematica"]["code_type"], "sequence_elements")
 
         self.assertIn("python", prog_map)
-        self.assertIn("def a(n):", prog_map["python"]["code"])
+        self.assertEqual(prog_map["python"]["code"], "def a(n):\n    return fib(n)")
+        self.assertEqual(prog_map["python"]["authors"], ["Jaap Spies", "Peter Luschny"])
+        self.assertEqual(prog_map["python"]["code_type"], "nth_term")
 
         self.assertIn("pari", prog_map)
         self.assertEqual(prog_map["pari"]["author"], "Michel Marcus")
         self.assertEqual(prog_map["pari"]["code_date"], "Nov 18 2013")
+        self.assertEqual(prog_map["pari"]["code"], "{a(n) = fibonacci(n)};")
+        self.assertEqual(prog_map["pari"]["code_type"], "nth_term")
 
-        # Sync to database and verify implementations table
+        # Sync to database and verify implementations & users tables
         conn = sqlite3.connect(":memory:")
         sync_sequence_to_db(parsed, conn=conn)
 
         cursor = conn.cursor()
-        cursor.execute("SELECT language, author, code_date, definition_code FROM implementations WHERE sequence_id = 'A000045' ORDER BY id")
+        cursor.execute(
+            "SELECT i.language, i.author, i.code_date, i.code_type, i.definition_code, u.username, u.password_hash "
+            "FROM implementations i JOIN users u ON i.user_id = u.id "
+            "WHERE i.sequence_id = 'A000045' ORDER BY i.id"
+        )
         rows = cursor.fetchall()
         self.assertEqual(len(rows), 4)
 
-        db_langs = [r[0] for r in rows]
-        self.assertEqual(db_langs, ["maple", "mathematica", "python", "pari"])
+        self.assertEqual([r[0] for r in rows], ["maple", "mathematica", "python", "pari"])
         self.assertEqual(rows[0][1], "Paul Barry")
         self.assertEqual(rows[0][2], "Jan 15 2005")
+        self.assertEqual(rows[0][3], "nth_term")
+        self.assertNotIn("Paul Barry", rows[0][4])
+        self.assertEqual(rows[0][5], "Paul Barry")
+        self.assertTrue(rows[0][6].startswith("pbkdf2:sha256:"))
+
+        self.assertEqual(rows[1][1], "Wesley Ivan Hurt")
+        self.assertEqual(rows[1][3], "sequence_elements")
+        self.assertEqual(rows[1][4], "Table[Fibonacci[n], {n, 0, 20}]")
+        self.assertEqual(rows[1][5], "Wesley Ivan Hurt")
+        self.assertTrue(rows[1][6].startswith("pbkdf2:sha256:"))
+
+        # Verify all 5 authors (including secondary author Peter Luschny) got accounts with distinct random passwords
+        cursor.execute("SELECT username, password_hash FROM users")
+        users = dict(cursor.fetchall())
+        for expected_user in ("Paul Barry", "Wesley Ivan Hurt", "Jaap Spies", "Peter Luschny", "Michel Marcus"):
+            self.assertIn(expected_user, users)
+            self.assertTrue(users[expected_user].startswith("pbkdf2:sha256:"))
+        self.assertEqual(len(set(users.values())), len(users))
+
+        # Re-syncing must be idempotent (no duplicate users or implementations)
+        sync_sequence_to_db(parsed, conn=conn)
+        cursor.execute("SELECT COUNT(*) FROM implementations WHERE sequence_id = 'A000045'")
+        self.assertEqual(cursor.fetchone()[0], 4)
+        cursor.execute("SELECT COUNT(*) FROM users")
+        self.assertEqual(cursor.fetchone()[0], 5)
 
 
 if __name__ == "__main__":

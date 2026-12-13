@@ -11,6 +11,7 @@ import json
 import sqlite3
 import datetime
 import html
+import urllib.parse
 import markdown
 from fastapi import FastAPI, HTTPException, Request, Form, Response
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, JSONResponse
@@ -71,7 +72,14 @@ EXECUTION_ENVIRONMENTS = {
     "jl": julia_env,
     "scala": scala_env,
 }
-from markdown_generator import generate_sequence_markdown, DEFAULT_DB_PATH, DEFAULT_OUTPUT_DIR, ensure_db_schema
+from markdown_generator import (
+    generate_sequence_markdown,
+    DEFAULT_DB_PATH,
+    DEFAULT_OUTPUT_DIR,
+    ensure_db_schema,
+    extract_author_and_date,
+    strip_comments_from_code,
+)
 from search_engine import OEISSearchEngine
 from i18n import (
     resolve_language,
@@ -540,6 +548,120 @@ def render_page(title: str, content_html: str, query: str = "", seq_id: str = ""
         }}
         .code-tab-panel.active {{
             display: block;
+        }}
+        .code-tab-meta {{
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 0.75rem;
+            margin: 0.4rem 0 0.5rem 0;
+            font-size: 0.85rem;
+            color: var(--text-muted);
+        }}
+        .code-author-link {{
+            color: var(--oeis-blue);
+            font-weight: 600;
+            text-decoration: none;
+        }}
+        .code-author-link:hover {{
+            text-decoration: underline;
+        }}
+        .code-date-badge {{
+            background: #f1f5f9;
+            border: 1px solid var(--border-color);
+            border-radius: 4px;
+            padding: 0.1rem 0.45rem;
+            font-size: 0.8rem;
+            color: var(--text-muted);
+        }}
+        .author-header-card {{
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 1.5rem 2rem;
+            margin-bottom: 1.5rem;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 1rem;
+        }}
+        .author-header-card h1 {{
+            margin: 0;
+            font-size: 1.75rem;
+            color: var(--oeis-blue);
+        }}
+        .author-stats {{
+            color: var(--text-muted);
+            font-size: 0.92rem;
+            margin-top: 0.25rem;
+        }}
+        .author-oeis-link {{
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4rem;
+            padding: 0.5rem 1rem;
+            background: var(--oeis-blue);
+            color: #ffffff;
+            border-radius: 6px;
+            text-decoration: none;
+            font-size: 0.9rem;
+            font-weight: 500;
+        }}
+        .author-oeis-link:hover {{
+            background: #004182;
+            color: #ffffff;
+        }}
+        .author-code-card {{
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 1rem 1.25rem;
+            margin-bottom: 1rem;
+        }}
+        .author-code-header {{
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.5rem;
+            margin-bottom: 0.65rem;
+        }}
+        .author-seq-link {{
+            font-size: 1rem;
+            font-weight: 700;
+            color: var(--oeis-blue);
+            text-decoration: none;
+        }}
+        .author-seq-link:hover {{
+            text-decoration: underline;
+        }}
+        .author-seq-name {{
+            color: var(--text-main);
+            font-weight: 400;
+            margin-left: 0.35rem;
+        }}
+        .author-code-badges {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.4rem;
+            align-items: center;
+        }}
+        .author-lang-badge {{
+            background: #e0f2fe;
+            color: #0369a1;
+            border-radius: 4px;
+            padding: 0.12rem 0.5rem;
+            font-size: 0.78rem;
+            font-weight: 600;
+        }}
+        .author-type-badge {{
+            background: #f3e8ff;
+            color: #6b21a8;
+            border-radius: 4px;
+            padding: 0.12rem 0.5rem;
+            font-size: 0.78rem;
+            font-weight: 500;
         }}
         .code-tabs-controls {{
             padding: 0 1rem 0.85rem 1rem;
@@ -1529,9 +1651,50 @@ def highlight_code_block(code: str, lang: str) -> str:
     return pygments.highlight(code, lexer, formatter)
 
 
-def _extract_code_tabs_from_section(section_name: str, section_body: str) -> list[dict[str, str]]:
-    """Extrait les blocs de code et leurs libellés depuis une section Markdown."""
-    tabs: list[dict[str, str]] = []
+def _load_sequence_impl_metadata(sid: str) -> dict:
+    """Charge depuis SQLite les métadonnées (auteur, date) des implémentations d'une séquence."""
+    meta = {"python_main": (None, None), "by_lang_code": {}}
+    if not sid or not os.path.exists(DEFAULT_DB_PATH):
+        return meta
+    conn = None
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        row = cur.execute(
+            """
+            SELECT i.author, i.code_date, u.username
+            FROM sequences s
+            JOIN implementations i ON s.current_implementation_id = i.id
+            LEFT JOIN users u ON i.user_id = u.id
+            WHERE s.id = ?
+            """,
+            (sid,),
+        ).fetchone()
+        if row:
+            meta["python_main"] = (row["author"] or row["username"], row["code_date"])
+        rows = cur.execute(
+            """
+            SELECT language, author, code_date, definition_code
+            FROM implementations
+            WHERE sequence_id = ?
+            """,
+            (sid,),
+        ).fetchall()
+        for r in rows:
+            key = ((r["language"] or "").strip().lower(), (r["definition_code"] or "").strip())
+            if r["author"] or r["code_date"]:
+                meta["by_lang_code"][key] = (r["author"], r["code_date"])
+    except Exception:
+        pass
+    finally:
+        if conn:
+            conn.close()
+    return meta
+
+
+def _extract_code_tabs_from_section(section_name: str, section_body: str, db_meta: dict | None = None) -> list[dict]:
+    """Extrait les blocs de code (sans commentaires), leurs libellés, auteurs et dates depuis une section Markdown."""
+    tabs: list[dict] = []
     current_h4 = ""
     current_bullet = ""
     token_re = re.compile(
@@ -1561,16 +1724,35 @@ def _extract_code_tabs_from_section(section_name: str, section_body: str) -> lis
             else:
                 label = code_lang.capitalize()
 
+            tab_lang = "sequence" if (code_lang in ("python", "py") and "Sequence(" in raw_code) else code_lang
+            hl_lang = "python" if tab_lang == "sequence" else tab_lang
+
+            author, code_date = extract_author_and_date(raw_code, hl_lang)
+            if section_name == "PROGRAMS":
+                clean_code = strip_comments_from_code(raw_code, hl_lang) or raw_code
+            else:
+                clean_code = raw_code
+
+            if db_meta:
+                if not author and not code_date:
+                    db_entry = db_meta.get("by_lang_code", {}).get((hl_lang, clean_code.strip()))
+                    if db_entry:
+                        author, code_date = db_entry
+                if section_name == "PYTHON IMPLEMENTATION" and not author:
+                    author, code_date = db_meta.get("python_main", (None, None))
+
             tabs.append({
                 "label": label,
-                "lang": "sequence" if (code_lang in ("python", "py") and "Sequence(" in raw_code) else code_lang,
-                "code": raw_code,
+                "lang": tab_lang,
+                "code": clean_code,
+                "author": author,
+                "code_date": code_date,
             })
     return tabs
 
 
-def _build_unified_programs_html(tabs: list[dict[str, str]], sid: str, lang: str) -> str:
-    """Construit un bloc HTML unique avec onglets, un seul bouton et un seul champ de résultat."""
+def _build_unified_programs_html(tabs: list[dict], sid: str, lang: str) -> str:
+    """Construit un bloc HTML unique avec onglets, métadonnées auteur/date hors boîte de code, un seul bouton et un seul champ de résultat."""
     counts: dict[str, int] = {}
     nav_buttons: list[str] = []
     panels: list[str] = []
@@ -1592,15 +1774,30 @@ def _build_unified_programs_html(tabs: list[dict[str, str]], sid: str, lang: str
         esc_code = html.escape(tab["code"])
         esc_lang = html.escape(tab["lang"])
         is_runnable = "true" if tab["lang"].lower() in EXECUTION_ENVIRONMENTS else "false"
+
+        meta_parts: list[str] = []
+        author = tab.get("author")
+        code_date = tab.get("code_date")
+        if author:
+            author_url = "/author/" + urllib.parse.quote(author, safe="")
+            meta_parts.append(
+                f'<span class="code-author-label">&#128100; '
+                f'<a href="{author_url}" class="code-author-link">{html.escape(author)}</a></span>'
+            )
+        if code_date:
+            meta_parts.append(f'<span class="code-date-badge">&#128197; {html.escape(code_date)}</span>')
+        meta_html = f'<div class="code-tab-meta">{"".join(meta_parts)}</div>' if meta_parts else ""
+
         panels.append(
             f'<div class="code-tab-panel{active_cls}" data-tab-index="{idx}" '
-            f'data-lang="{esc_lang}" data-code="{esc_code}" data-runnable="{is_runnable}">{highlighted}</div>'
+            f'data-lang="{esc_lang}" data-code="{esc_code}" data-runnable="{is_runnable}">'
+            f'{meta_html}{highlighted}</div>'
         )
 
     first_disabled = "" if (tabs and tabs[0]["lang"].lower() in EXECUTION_ENVIRONMENTS) else " disabled"
 
     return f"""
-<h3>PYTHON IMPLEMENTATION &amp; PROGRAMS</h3>
+<h3>Code</h3>
 <div class="code-tabs-card">
     <div class="code-tabs-nav">
         {"".join(nav_buttons)}
@@ -1626,14 +1823,16 @@ def render_sequence_markdown_to_html(md_text: str, sid: str, lang: str = "en") -
     Convertit le Markdown d'une séquence en HTML avec :
     1. Regroupement des sections PYTHON IMPLEMENTATION et PROGRAMS en un bloc à onglets unique
     2. Coloration syntaxique complète via Pygments (supportant Mathematica, Maple, Python, etc.)
-    3. Un seul bouton d'évaluation (100 premiers termes, timeout 1s) et un seul champ résultat
+    3. Affichage de l'auteur (cliquable vers /author/<nom>) et de la date hors de la boîte de code
+    4. Un seul bouton d'évaluation (100 premiers termes, timeout 1s) et un seul champ résultat
     """
     has_sequence_widget = False
+    db_meta = _load_sequence_impl_metadata(sid)
     section_re = re.compile(
         r'(^###\s+(PYTHON IMPLEMENTATION|PROGRAMS)\b[^\n]*\n.*?)(?=^###\s+|\Z)',
         re.MULTILINE | re.DOTALL,
     )
-    extracted_tabs: list[dict[str, str]] = []
+    extracted_tabs: list[dict] = []
     placeholder = "UNIFIED_PROGRAMS_PLACEHOLDER_TOKEN"
     replaced_first = False
 
@@ -1641,7 +1840,7 @@ def render_sequence_markdown_to_html(md_text: str, sid: str, lang: str = "en") -
         nonlocal replaced_first, has_sequence_widget
         sec_name = m.group(2).strip()
         sec_body = m.group(1)
-        sec_tabs = _extract_code_tabs_from_section(sec_name, sec_body)
+        sec_tabs = _extract_code_tabs_from_section(sec_name, sec_body, db_meta=db_meta)
         if any(t_item["lang"] == "sequence" for t_item in sec_tabs):
             has_sequence_widget = True
         extracted_tabs.extend(sec_tabs)
@@ -1893,6 +2092,126 @@ def api_create_and_serve(seq_id: str):
         raise HTTPException(status_code=500, detail=f"Error generating {sid}: {str(e)}")
     finally:
         conn.close()
+
+
+@app.get("/author/{author_name:path}", response_class=HTMLResponse)
+def author_page(author_name: str, request: Request = None, language: str = None):
+    """
+    Affiche la page d'un auteur de code :
+    - Liste des codes dont il est l'auteur (avec lien vers chaque suite, langage, date, type)
+    - Lien vers sa page utilisateur sur l'OEIS original (https://oeis.org/wiki/User:...)
+    """
+    lang = resolve_language(request, language)
+    clean_author = urllib.parse.unquote(author_name).strip()
+    if not clean_author:
+        raise HTTPException(status_code=404, detail="Author not found")
+
+    conn = get_db()
+    try:
+        ensure_db_schema(conn)
+        cur = conn.cursor()
+        rows = cur.execute(
+            """
+            SELECT i.sequence_id, s.name AS seq_name, i.language, i.author, i.code_date,
+                   i.code_type, i.definition_code, u.username
+            FROM implementations i
+            LEFT JOIN users u ON i.user_id = u.id
+            LEFT JOIN sequences s ON i.sequence_id = s.id
+            WHERE LOWER(i.author) = LOWER(?) OR LOWER(u.username) = LOWER(?)
+            ORDER BY i.sequence_id ASC, i.language ASC, i.id DESC
+            """,
+            (clean_author, clean_author),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    # Déduplication par (sequence_id, language, definition_code)
+    unique_impls = []
+    seen_keys: set[tuple[str, str, str]] = set()
+    display_name = clean_author
+    for r in rows:
+        sid = r["sequence_id"]
+        prog_lang = (r["language"] or "python").strip().lower()
+        code_str = (r["definition_code"] or "").strip()
+        key = (sid, prog_lang, code_str)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        if r["author"]:
+            display_name = r["author"]
+        elif r["username"]:
+            display_name = r["username"]
+        unique_impls.append({
+            "sequence_id": sid,
+            "seq_name": r["seq_name"] or "",
+            "language": prog_lang,
+            "code_date": r["code_date"],
+            "code_type": r["code_type"],
+            "definition_code": code_str,
+        })
+
+    user_slug = "_".join(display_name.strip().split())
+    oeis_user_url = f"https://oeis.org/wiki/User:{urllib.parse.quote(user_slug, safe='._-')}"
+
+    seq_count = len({item["sequence_id"] for item in unique_impls})
+    code_count = len(unique_impls)
+    if lang == "fr":
+        stats_text = f"{code_count} code(s) sur {seq_count} suite(s)"
+        oeis_link_label = "Page OEIS originale"
+        empty_msg = "Aucun code enregistré dans la base locale pour cet auteur."
+        type_labels = {
+            "sequence_elements": "éléments de la suite",
+            "nth_term": "n-ième terme",
+        }
+    else:
+        stats_text = f"{code_count} program(s) across {seq_count} sequence(s)"
+        oeis_link_label = "Original OEIS page"
+        empty_msg = "No code implementations recorded in the local database for this author."
+        type_labels = {
+            "sequence_elements": "sequence elements",
+            "nth_term": "n-th term",
+        }
+
+    cards_html: list[str] = []
+    for item in unique_impls:
+        sid = item["sequence_id"]
+        seq_name_html = f'<span class="author-seq-name">— {html.escape(item["seq_name"])}</span>' if item["seq_name"] else ""
+        badges = [f'<span class="author-lang-badge">{html.escape(item["language"])}</span>']
+        if item["code_type"]:
+            type_label = type_labels.get(item["code_type"], item["code_type"])
+            badges.append(f'<span class="author-type-badge">{html.escape(type_label)}</span>')
+        if item["code_date"]:
+            badges.append(f'<span class="code-date-badge">&#128197; {html.escape(item["code_date"])}</span>')
+        highlighted = highlight_code_block(item["definition_code"], item["language"])
+        cards_html.append(
+            f'<div class="author-code-card">'
+            f'<div class="author-code-header">'
+            f'<div><a href="/{html.escape(sid)}" class="author-seq-link">{html.escape(sid)}</a>{seq_name_html}</div>'
+            f'<div class="author-code-badges">{"".join(badges)}</div>'
+            f'</div>'
+            f'{highlighted}'
+            f'</div>'
+        )
+
+    body_list = "".join(cards_html) if cards_html else f'<div class="sequence-card"><p>{html.escape(empty_msg)}</p></div>'
+
+    content = f"""
+    <div class="author-header-card">
+        <div>
+            <h1>&#128100; {html.escape(display_name)}</h1>
+            <div class="author-stats">{html.escape(stats_text)}</div>
+        </div>
+        <a href="{oeis_user_url}" target="_blank" rel="noopener" class="author-oeis-link">
+            &#127760; {html.escape(oeis_link_label)}
+        </a>
+    </div>
+    {body_list}
+    """
+
+    response = HTMLResponse(content=render_page(display_name, content, lang=lang, request=request))
+    if request and ("language" in request.query_params or "lang" in request.query_params):
+        response.set_cookie("language", lang, max_age=31536000, path="/")
+    return response
 
 
 @app.get("/{seq_id}", response_class=HTMLResponse)

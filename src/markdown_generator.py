@@ -5,11 +5,14 @@ selon les spécifications de https://oeis.org/eishelp1.html et les combine avec 
 locale SQLite si disponible.
 """
 
+import hashlib
 import itertools
 import logging
 import os
 import re
+import secrets
 import sqlite3
+import unicodedata
 import urllib.error
 import urllib.request
 
@@ -311,6 +314,18 @@ def ensure_db_schema(conn) -> None:
     """Vérifie et met à jour le schéma SQLite si des tables ou colonnes manquent."""
     try:
         cursor = conn.cursor()
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='users'")
+        if not cursor.fetchone():
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username VARCHAR(150) UNIQUE NOT NULL,
+                    email VARCHAR(150) UNIQUE NOT NULL,
+                    password_hash VARCHAR(255) DEFAULT '',
+                    role VARCHAR(20) DEFAULT 'contributor',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='sequences'")
         if not cursor.fetchone():
             cursor.execute("""
@@ -358,6 +373,7 @@ def ensure_db_schema(conn) -> None:
                     language VARCHAR(50) DEFAULT 'python',
                     author VARCHAR(150),
                     code_date VARCHAR(50),
+                    code_type VARCHAR(30),
                     definition_code TEXT NOT NULL,
                     iterf_code TEXT,
                     itemf_code TEXT,
@@ -379,81 +395,413 @@ def ensure_db_schema(conn) -> None:
                 cursor.execute("ALTER TABLE implementations ADD COLUMN author VARCHAR(150)")
             if "code_date" not in cols:
                 cursor.execute("ALTER TABLE implementations ADD COLUMN code_date VARCHAR(50)")
+            if "code_type" not in cols:
+                cursor.execute("ALTER TABLE implementations ADD COLUMN code_type VARCHAR(30)")
         conn.commit()
     except Exception as e:
         logging.warning("Erreur ensure_db_schema: %s", e)
 
 
-def extract_author_and_date(code_text: str):
+_AUTHOR_NAME_RE = re.compile(
+    r"(?<![a-zA-Z0-9])_(?:From\s+)?([A-Z\u00C0-\u024F][a-zA-Z0-9\.,\x27\u2019\u00C0-\u024F \-]{1,60}[a-zA-Z0-9\.\u00C0-\u024F])_(?![a-zA-Z0-9])"
+)
+_IGNORED_UNDERSCORE_TOKENS = {"start", "end", "alternative", "note"}
+
+
+def _get_comment_syntax(language: str) -> tuple[list[str], list[tuple[str, str, bool]], str]:
     """
-    Extrait l'auteur et la date mentionnés dans les commentaires d'un bloc de code OEIS.
+    Retourne (line_prefixes, block_delimiters, string_quotes) pour un langage donné.
+    block_delimiters : liste de (open_tok, close_tok, nested).
+    """
+    lang = (language or "").strip().lower()
+    if lang in ("mathematica", "pascal", "ocaml", "sml", "coq"):
+        return [], [("(*", "*)", True)], '"'
+    if lang == "maple":
+        return ["#"], [("(*", "*)", True)], '"'
+    if lang in ("python", "sagemath", "ruby", "perl", "r", "bash", "sh", "awk", "nim", "crystal", "elixir", "gap"):
+        return ["#"], [], "\"'"
+    if lang == "julia":
+        return ["#"], [("#=", "=#", True)], '"'
+    if lang in ("pari", "gp", "pari/gp"):
+        return ["\\\\"], [("/*", "*/", False)], '"'
+    if lang == "magma":
+        return ["//"], [("/*", "*/", False)], '"'
+    if lang == "maxima":
+        return [], [("/*", "*/", False)], '"'
+    if lang in ("haskell", "elm", "idris", "agda"):
+        return ["--"], [("{-", "-}", True)], '"'
+    if lang in ("axiom", "fricas", "aldor"):
+        return ["--", "++"], [], '"'
+    if lang == "lua":
+        return ["--"], [("--[[", "]]", False)], "\"'"
+    if lang in ("sql", "ada", "vhdl"):
+        return ["--"], [("/*", "*/", False)], "'"
+    if lang in ("c", "cpp", "c++", "java", "scala", "rust", "go", "csharp", "c#", "kotlin", "swift", "d", "dart", "zig", "bc"):
+        return ["//"], [("/*", "*/", False)], '"'
+    if lang in ("javascript", "js", "typescript", "ts", "php", "groovy"):
+        return ["//"], [("/*", "*/", False)], "\"'"
+    if lang in ("matlab", "octave", "prolog", "erlang", "tex", "latex"):
+        return ["%"], [], '"'
+    if lang in ("lisp", "common lisp", "scheme", "clojure", "racket", "elisp", "asm"):
+        return [";"], [], '"'
+    if lang == "fortran":
+        return ["!"], [], "\"'"
+    if lang == "j":
+        return ["NB."], [], "'"
+    if lang in ("basic", "vb", "vba", "freebasic", "qbasic"):
+        return ["'"], [], '"'
+    # Fallback générique
+    return ["//", "\\\\", "#", "--"], [("/*", "*/", False), ("(*", "*)", True), ("{-", "-}", True)], '"'
+
+
+def _split_code_and_comments(code_text: str, language: str = "") -> tuple[str, list[str]]:
+    """
+    Sépare un bloc de code en (code_sans_commentaires, liste_des_commentaires)
+    en respectant les chaînes de caractères et la syntaxe de commentaires du langage.
+    """
+    if not code_text:
+        return "", []
+
+    line_prefixes, block_delims, string_quotes = _get_comment_syntax(language)
+    out_chars: list[str] = []
+    comments: list[str] = []
+
+    i = 0
+    n = len(code_text)
+    in_quote: str | None = None
+
+    while i < n:
+        ch = code_text[i]
+
+        # Dans une chaîne de caractères
+        if in_quote is not None:
+            out_chars.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out_chars.append(code_text[i + 1])
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+
+        # Début d'un commentaire bloc
+        matched_block = False
+        for open_tok, close_tok, nested in block_delims:
+            if code_text.startswith(open_tok, i):
+                start = i
+                i += len(open_tok)
+                depth = 1
+                while i < n and depth > 0:
+                    if nested and code_text.startswith(open_tok, i):
+                        depth += 1
+                        i += len(open_tok)
+                    elif code_text.startswith(close_tok, i):
+                        depth -= 1
+                        i += len(close_tok)
+                    else:
+                        i += 1
+                comments.append(code_text[start:i])
+                matched_block = True
+                break
+        if matched_block:
+            continue
+
+        # Début d'un commentaire ligne
+        matched_line = False
+        for prefix in line_prefixes:
+            if code_text.startswith(prefix, i):
+                nl = code_text.find("\n", i)
+                if nl == -1:
+                    comments.append(code_text[i:])
+                    i = n
+                else:
+                    comments.append(code_text[i:nl])
+                    out_chars.append("\n")
+                    i = nl + 1
+                matched_line = True
+                break
+        if matched_line:
+            continue
+
+        # Début d'une chaîne de caractères
+        if ch in string_quotes:
+            in_quote = ch
+            out_chars.append(ch)
+            i += 1
+            continue
+
+        out_chars.append(ch)
+        i += 1
+
+    raw_clean = "".join(out_chars)
+    cleaned_lines: list[str] = []
+    for line in raw_clean.splitlines():
+        stripped_right = line.rstrip()
+        if stripped_right.strip():
+            cleaned_lines.append(stripped_right)
+
+    return "\n".join(cleaned_lines), comments
+
+
+def strip_comments_from_code(code_text: str, language: str = "") -> str:
+    """Retourne le code débarrassé de ses commentaires selon la syntaxe du langage."""
+    clean_code, _ = _split_code_and_comments(code_text, language)
+    return clean_code
+
+
+def extract_authors_from_text(text: str) -> list[str]:
+    """
+    Extrait tous les noms d'auteurs OEIS encadrés par des underscores (ex: _Wesley Ivan Hurt_).
+    Retourne une liste dédupliquée en conservant l'ordre d'apparition.
+    """
+    if not text:
+        return []
+    authors: list[str] = []
+    seen: set[str] = set()
+    for m in _AUTHOR_NAME_RE.finditer(text):
+        name = m.group(1).strip()
+        if name.lower().startswith("from "):
+            name = name[5:].strip()
+        if not name or name.lower() in _IGNORED_UNDERSCORE_TOKENS:
+            continue
+        if name not in seen:
+            seen.add(name)
+            authors.append(name)
+    return authors
+
+
+def extract_author_and_date(code_text: str, language: str = ""):
+    """
+    Extrait l'auteur principal et la date mentionnés dans les commentaires d'un bloc de code OEIS.
     Exemples :
     - /* _Martin Ettl_, Oct 21 2012 */ -> ('Martin Ettl', 'Oct 21 2012')
     - (* _Harvey P. Dale_, Aug 03 2014 *) -> ('Harvey P. Dale', 'Aug 03 2014')
     - # _N. J. A. Sloane_, 1991 -> ('N. J. A. Sloane', '1991')
     """
-    author = None
-    date_str = None
-    author_match = re.search(r'_(?:From\s+)?([A-Za-z\.\s\-’\'\(\)]+?)_', code_text)
-    if author_match:
-        author = author_match.group(1).strip()
-        if author.lower().startswith('from '):
-            author = author[5:].strip()
+    _, comments = _split_code_and_comments(code_text, language)
+    if comments:
+        search_text = "\n".join(comments)
+    elif not language:
+        search_text = code_text
+    else:
+        return None, None
 
+    authors = extract_authors_from_text(search_text)
+    author = authors[0] if authors else None
+
+    date_str = None
     date_match = re.search(
         r'\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?'
         r'(?:\s+\d{1,2}(?:st|nd|rd|th)?)?(?:,)?\s+\d{4}\b',
-        code_text,
+        search_text,
         re.IGNORECASE
     )
     if date_match:
         date_str = date_match.group(0).strip()
     else:
-        year_match = re.search(r'\b(19\d{2}|20\d{2})\b', code_text)
+        year_match = re.search(r'\b(19\d{2}|20\d{2})\b', search_text)
         if year_match:
             date_str = year_match.group(1).strip()
 
     return author, date_str
 
 
+def classify_code_type(code_text: str, language: str = "") -> str:
+    """
+    Identifie le type d'un programme OEIS (sans commentaires) :
+    - 'sequence_elements' : code calculant un certain nombre d'éléments de la suite
+    - 'nth_term'          : code définissant le n-ième terme de la suite
+    """
+    code = (code_text or "").strip()
+    lang = (language or "").strip().lower()
+    if not code:
+        return "sequence_elements"
+
+    # 1. Indices forts de calcul d'un ensemble / nombre d'éléments de la suite
+    if lang == "mathematica":
+        if re.search(r'\b(?:Table|Array|LinearRecurrence|CoefficientList|Range|NestList|RecurrenceTable|FoldList|Reap)\s*\[', code):
+            return "sequence_elements"
+        if re.search(r'\b(?:Do|For)\s*\[.*\bPrint\s*\[', code, re.DOTALL):
+            return "sequence_elements"
+        if re.search(r'^\s*[a-zA-Z]\w*\s*\[[^\]]*_\s*(?:,[^\]]*)?\]\s*:?=', code, re.MULTILINE):
+            return "nth_term"
+
+    if lang == "maple":
+        if re.search(r'\bseq\s*\(|\bselect\s*\([^)]*\.\.|\bfor\s+\w+\s+from\s+\d+\s+to\s+\d+|\bseries\s*\(', code):
+            return "sequence_elements"
+        if re.search(r':=\s*proc\s*\(|\b->\b', code):
+            return "nth_term"
+
+    if lang in ("pari", "gp", "pari/gp"):
+        if re.search(r'\b(?:vector|Vec|for|forprime|forstep|listput|print|print1)\s*\(', code):
+            return "sequence_elements"
+        if re.search(r'^\s*\{?\s*[a-zA-Z]\w*\s*\([^)]*\)\s*=', code, re.MULTILINE):
+            return "nth_term"
+
+    if lang in ("python", "sagemath"):
+        if re.search(r'\[[^\]]*\bfor\b[^\]]*\bin\s+range\s*\(', code, re.DOTALL):
+            return "sequence_elements"
+        if re.search(r'\bislice\s*\(|\bprint\s*\(|\bfibonacci_sequence\s*\(|\b\.list\s*\(', code):
+            return "sequence_elements"
+        if re.search(r'^for\s+\w+\s+in\s+range\s*\(', code, re.MULTILINE):
+            return "sequence_elements"
+        if re.search(r'^\s*def\s+\w+\s*\(|\blambda\s+\w+\s*:', code, re.MULTILINE):
+            return "nth_term"
+
+    if lang == "magma":
+        if re.search(r'\[[^\]]*:\s*\w+\s+in\s+\[[^\]]*\.\.|\bfor\s+\w+\s+in\s+\[[^\]]*\.\.', code):
+            return "sequence_elements"
+        if re.search(r':=\s*func\s*<|\bfunction\s+\w+\s*\(', code):
+            return "nth_term"
+
+    if lang == "maxima":
+        if re.search(r'\b(?:makelist|create_list|taylor)\s*\(', code):
+            return "sequence_elements"
+        if re.search(r'^\s*\w+\s*\([^)]*\)\s*:=', code, re.MULTILINE):
+            return "nth_term"
+
+    if lang == "haskell":
+        if re.search(r'\btake\s+\d+|\bmap\s+\w+\s+\[\d+\.\.\d+\]', code):
+            return "sequence_elements"
+        if re.search(r'^\s*[a-z]\w*\s+[a-z]\w*\s*=', code, re.MULTILINE):
+            return "nth_term"
+
+    if lang == "julia":
+        if re.search(r'\b(?:println|print)\s*\(|\[[^\]]*\bfor\b[^\]]*\bin\s+\d+:\d+', code):
+            return "sequence_elements"
+        if re.search(r'^\s*function\s+\w+\s*\(|^\s*\w+\s*\([^)]*\)\s*=', code, re.MULTILINE):
+            return "nth_term"
+
+    if lang == "gap":
+        if re.search(r'\bfor\s+\w+\s+in\s+\[[^\]]*\.\.|\bList\s*\(\s*\[[^\]]*\.\.', code):
+            return "sequence_elements"
+        if re.search(r':=\s*function\s*\(', code):
+            return "nth_term"
+
+    if lang == "scala":
+        if re.search(r'\bto\s+\d+\)\s*\.map\s*\(|\bprintln\s*\(', code):
+            return "sequence_elements"
+        if re.search(r'^\s*def\s+\w+\s*\(', code, re.MULTILINE):
+            return "nth_term"
+
+    if lang in ("axiom", "fricas"):
+        if re.search(r'\[[^\]]*\bfor\b[^\]]*\bin\s+\d+\.\.\d+', code):
+            return "sequence_elements"
+
+    # 2. Heuristiques transversales
+    if re.search(r'\b(?:Table|makelist|vector|print|println|printf|print1|islice)\s*[\(\[]|\d+\s*\.\.\s*\d+|\brange\s*\(\s*\d+', code):
+        return "sequence_elements"
+    if re.search(r'^\s*(?:def|function|proc)\s+\w+\s*\(|^\s*[aA]\d*\s*\(\s*\w+\s*\)\s*:?=|\blambda\s+\w+\s*:', code, re.MULTILINE):
+        return "nth_term"
+    if re.search(r'\b[a-zA-Z]\w*\s*\(\s*n\s*\)', code):
+        return "nth_term"
+
+    return "sequence_elements"
+
+
+def generate_random_password_hash() -> str:
+    """Génère un mot de passe aléatoire sécurisé et retourne son empreinte PBKDF2-SHA256 salée."""
+    raw_password = secrets.token_urlsafe(24)
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", raw_password.encode("utf-8"), salt.encode("utf-8"), 100_000)
+    return f"pbkdf2:sha256:100000${salt}${dk.hex()}"
+
+
+def _slugify_author_email(author_name: str) -> str:
+    """Construit un préfixe d'email ASCII propre à partir d'un nom d'auteur OEIS."""
+    normalized = unicodedata.normalize("NFKD", author_name).encode("ascii", "ignore").decode("ascii")
+    slug = re.sub(r"[^a-zA-Z0-9]+", ".", normalized.lower()).strip(".")
+    return slug or "oeis.author"
+
+
+def get_or_create_author_user(conn, author_name: str) -> int:
+    """
+    Récupère ou crée un compte utilisateur dans la table 'users' pour un auteur OEIS
+    identifié entre underscores (ex: _Wesley Ivan Hurt_), avec un mot de passe aléatoire.
+    Retourne l'ID de l'utilisateur.
+    """
+    clean_name = (author_name or "").strip().strip("_").strip()
+    if not clean_name:
+        return 1
+
+    cursor = conn.cursor()
+    cursor.execute("SELECT id FROM users WHERE username = ?", (clean_name,))
+    row = cursor.fetchone()
+    if row:
+        return row[0]
+
+    base_slug = _slugify_author_email(clean_name)
+    email = f"{base_slug}@oeis.local"
+    suffix = 2
+    while True:
+        cursor.execute("SELECT 1 FROM users WHERE email = ?", (email,))
+        if not cursor.fetchone():
+            break
+        email = f"{base_slug}{suffix}@oeis.local"
+        suffix += 1
+
+    password_hash = generate_random_password_hash()
+    cursor.execute(
+        """
+        INSERT INTO users (username, email, password_hash, role)
+        VALUES (?, ?, ?, 'contributor')
+        """,
+        (clean_name, email, password_hash),
+    )
+    return cursor.lastrowid
+
+
 def extract_programs_from_seq_data(seq_data: dict) -> list[dict]:
     """
     Extrait tous les programmes depuis seq_data['programs'] (Maple, Mathematica, autres).
     Chaque élément est un dictionnaire :
-    {'language': str, 'code': str, 'author': str | None, 'code_date': str | None}
+    {
+        'language': str,
+        'code': str,              # code sans les commentaires
+        'raw_code': str,          # code brut d'origine
+        'author': str | None,     # auteur principal tiré du commentaire
+        'authors': list[str],     # tous les auteurs _Nom_ trouvés dans le commentaire
+        'code_date': str | None,  # date tirée du commentaire
+        'code_type': str,         # 'sequence_elements' ou 'nth_term'
+    }
     """
     programs_dict = seq_data.get('programs', {})
     results = []
 
+    def _append_program(lang: str, raw_code: str):
+        if not raw_code.strip():
+            return
+        clean_code, comments = _split_code_and_comments(raw_code, lang)
+        if not clean_code.strip():
+            return
+        comments_text = "\n".join(comments)
+        authors = extract_authors_from_text(comments_text)
+        author, code_date = extract_author_and_date(raw_code, lang)
+        if author and author not in authors:
+            authors.insert(0, author)
+        code_type = classify_code_type(clean_code, lang)
+        results.append({
+            'language': lang,
+            'code': clean_code,
+            'raw_code': raw_code,
+            'author': author,
+            'authors': authors,
+            'code_date': code_date,
+            'code_type': code_type,
+        })
+
     # 1. Maple (%p)
     maple_lines = programs_dict.get('maple', [])
     if maple_lines:
-        blocks = split_by_alternative(maple_lines)
-        for b in blocks:
-            code_text = '\n'.join(b).strip('\r\n')
-            if code_text.strip():
-                author, code_date = extract_author_and_date(code_text)
-                results.append({
-                    'language': 'maple',
-                    'code': code_text,
-                    'author': author or seq_data.get('author'),
-                    'code_date': code_date
-                })
+        for b in split_by_alternative(maple_lines):
+            _append_program('maple', '\n'.join(b).strip('\r\n'))
 
     # 2. Mathematica (%t)
     math_lines = programs_dict.get('mathematica', [])
     if math_lines:
-        blocks = split_by_alternative(math_lines)
-        for b in blocks:
-            code_text = '\n'.join(b).strip('\r\n')
-            if code_text.strip():
-                author, code_date = extract_author_and_date(code_text)
-                results.append({
-                    'language': 'mathematica',
-                    'code': code_text,
-                    'author': author or seq_data.get('author'),
-                    'code_date': code_date
-                })
+        for b in split_by_alternative(math_lines):
+            _append_program('mathematica', '\n'.join(b).strip('\r\n'))
 
     # 3. Autres langages (%o)
     other_lines = programs_dict.get('other', [])
@@ -485,17 +833,8 @@ def extract_programs_from_seq_data(seq_data: dict) -> list[dict]:
 
         for lang_name, lines in programs_list:
             norm_lang = normalize_code_lang(lang_name)
-            sub_blocks = split_by_alternative(lines)
-            for b in sub_blocks:
-                code_text = '\n'.join(b).strip('\r\n')
-                if code_text.strip():
-                    author, code_date = extract_author_and_date(code_text)
-                    results.append({
-                        'language': norm_lang,
-                        'code': code_text,
-                        'author': author or seq_data.get('author'),
-                        'code_date': code_date
-                    })
+            for b in split_by_alternative(lines):
+                _append_program(norm_lang, '\n'.join(b).strip('\r\n'))
 
     return results
 
@@ -607,25 +946,38 @@ def sync_sequence_to_db(seq_data: dict, conn=None) -> None:
             code_str = prog['code']
             p_lang = prog['language']
             p_author = prog.get('author')
+            p_authors = prog.get('authors') or ([p_author] if p_author else [])
             p_date = prog.get('code_date')
+            p_type = prog.get('code_type')
+
+            # Créer un compte utilisateur avec mot de passe aléatoire pour chaque auteur _Nom_
+            user_id = 1
+            for idx_a, auth_name in enumerate(p_authors):
+                uid = get_or_create_author_user(conn, auth_name)
+                if idx_a == 0:
+                    user_id = uid
 
             cursor.execute("""
-                SELECT id FROM implementations 
-                WHERE sequence_id = ? AND definition_code = ?
-            """, (sid, code_str))
+                SELECT id FROM implementations
+                WHERE sequence_id = ? AND language = ? AND definition_code = ?
+            """, (sid, p_lang, code_str))
             row_impl = cursor.fetchone()
             if row_impl:
                 cursor.execute("""
-                    UPDATE implementations 
-                    SET language = ?, author = COALESCE(author, ?), code_date = COALESCE(code_date, ?)
+                    UPDATE implementations
+                    SET user_id = ?,
+                        author = COALESCE(?, author),
+                        code_date = COALESCE(?, code_date),
+                        code_type = COALESCE(?, code_type)
                     WHERE id = ?
-                """, (p_lang, p_author, p_date, row_impl[0]))
+                """, (user_id, p_author, p_date, p_type, row_impl[0]))
             else:
                 cursor.execute("""
                     INSERT INTO implementations (
-                        sequence_id, user_id, status, language, author, code_date, definition_code, description, test_status
-                    ) VALUES (?, 1, 'approved', ?, ?, ?, ?, ?, 'untested')
-                """, (sid, p_lang, p_author, p_date, code_str, f"{p_lang.capitalize()} program from .seq"))
+                        sequence_id, user_id, status, language, author, code_date, code_type,
+                        definition_code, description, test_status
+                    ) VALUES (?, ?, 'approved', ?, ?, ?, ?, ?, ?, 'untested')
+                """, (sid, user_id, p_lang, p_author, p_date, p_type, code_str, f"{p_lang.capitalize()} program from .seq"))
 
         conn.commit()
     except Exception as e:
