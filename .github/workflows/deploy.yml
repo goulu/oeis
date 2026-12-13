@@ -32,11 +32,11 @@ jobs:
             set -euo pipefail
 
             if [ -n "${VPS_APP_DIR:-}" ]; then
-              APP_DIR="$VPS_APP_DIR"
-            elif [ -d "/home/oeis" ]; then
-              APP_DIR="/home/oeis"
-            else
+              APP_DIR="${VPS_APP_DIR/#\~/$HOME}"
+            elif [ -d "$HOME/oeis" ]; then
               APP_DIR="$HOME/oeis"
+            else
+              APP_DIR="/home/oeis"
             fi
             SERVICE_NAME="${VPS_SERVICE_NAME:-oeis}"
 
@@ -65,8 +65,8 @@ jobs:
             sudo systemctl is-active --quiet "$SERVICE_NAME"
             echo "==> Service $SERVICE_NAME actif."
         env:
-          VPS_APP_DIR: ${{ vars.VPS_APP_DIR }}
-          VPS_SERVICE_NAME: ${{ vars.VPS_SERVICE_NAME }}
+          VPS_APP_DIR: ${{ secrets.VPS_APP_DIR || vars.VPS_APP_DIR }}
+          VPS_SERVICE_NAME: ${{ secrets.VPS_SERVICE_NAME || vars.VPS_SERVICE_NAME }}
 
       - name: Health check https://oeis.drgoulu.com
         run: |
