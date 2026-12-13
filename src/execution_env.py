@@ -239,7 +239,13 @@ python_env = ExecutionEnvironment(
     pythonpath=(SRC_DIR,),
 )
 
-# Instance dérivée pour les objets Sequence avec goulib.math2, goulib.itertools2 et goulib.containers
+# Instance dérivée pour les objets Sequence avec goulib.math2, goulib.itertools2 et Sequence
+try:
+    from goulib.containers import Sequence as _GoulibSequence  # noqa: F401
+    _SEQUENCE_IMPORTS = ["goulib.containers", "from goulib.containers import Sequence"]
+except ImportError:
+    _SEQUENCE_IMPORTS = ["goulib.sequence", "from goulib.sequence import Sequence"]
+
 sequence_env = python_env.derive(
     name="sequence",
     imports=[
@@ -247,8 +253,7 @@ sequence_env = python_env.derive(
         "goulib.math2 as math2",
         "goulib.itertools2",
         "goulib.itertools2 as itertools2",
-        "goulib.containers",
-        "from goulib.containers import Sequence",
+        *_SEQUENCE_IMPORTS,
     ],
 )
 

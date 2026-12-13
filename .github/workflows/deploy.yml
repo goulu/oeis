@@ -19,54 +19,64 @@ jobs:
       url: https://oeis.drgoulu.com
 
     steps:
-      - name: Deploy via SSH to Infomaniak VPS
-        uses: appleboy/ssh-action@v1.2.0
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup SSH key
+        uses: webfactory/ssh-agent@v0.9.0
         with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USER }}
-          key: ${{ secrets.SSH_VPS_KEY || secrets.VPS_SSH_KEY }}
-          port: ${{ secrets.VPS_PORT || 22 }}
-          script_stop: true
-          envs: VPS_APP_DIR,VPS_SERVICE_NAME
-          script: |
+          ssh-private-key: ${{ secrets.SSH_VPS_KEY || secrets.VPS_SSH_KEY }}
+
+      - name: Sync files to /home/oeis/app and restart oeis.service
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT || 22 }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          ssh-keyscan -p "$VPS_PORT" -H "$VPS_HOST" >> ~/.ssh/known_hosts
+
+          echo "==> Transfert des fichiers vers /tmp/oeis-deploy sur le VPS"
+          rsync -az --delete \
+            -e "ssh -p $VPS_PORT" \
+            --exclude='.git' \
+            --exclude='.github' \
+            --exclude='.venv' \
+            --exclude='.vscode' \
+            --exclude='__pycache__' \
+            --exclude='*.pyc' \
+            --exclude='oeis.db' \
+            --exclude='seq/' \
+            --exclude='sequences/' \
+            ./ "${VPS_USER}@${VPS_HOST}:/tmp/oeis-deploy/"
+
+          echo "==> Déploiement dans /home/oeis/app et redémarrage de oeis.service"
+          ssh -p "$VPS_PORT" "${VPS_USER}@${VPS_HOST}" 'bash -s' <<'EOF'
             set -euo pipefail
+            APP_DIR="/home/oeis/app"
 
-            if [ -n "${VPS_APP_DIR:-}" ]; then
-              APP_DIR="${VPS_APP_DIR/#\~/$HOME}"
-            elif [ -d "$HOME/oeis" ]; then
-              APP_DIR="$HOME/oeis"
-            else
-              APP_DIR="/home/oeis"
-            fi
-            SERVICE_NAME="${VPS_SERVICE_NAME:-oeis}"
-
-            echo "==> Déploiement dans $APP_DIR"
-            cd "$APP_DIR"
-
-            echo "==> Mise à jour du code depuis origin/main"
-            git fetch origin main
-            git checkout main
-            git pull --ff-only origin main
+            sudo rsync -a \
+              --exclude='.venv' \
+              --exclude='oeis.db' \
+              --exclude='seq/' \
+              --exclude='sequences/' \
+              /tmp/oeis-deploy/ "$APP_DIR/"
+            sudo chown -R oeis:oeis "$APP_DIR/src" "$APP_DIR/tests" "$APP_DIR/create.sql" "$APP_DIR/requirements.txt" "$APP_DIR/robots.txt" "$APP_DIR/start.sh" "$APP_DIR/README.md"
+            sudo chmod +x "$APP_DIR/start.sh"
+            rm -rf /tmp/oeis-deploy
 
             echo "==> Mise à jour des dépendances Python"
-            if [ -x "$APP_DIR/.venv/bin/pip" ]; then
-              "$APP_DIR/.venv/bin/pip" install --quiet -r requirements.txt
-            elif command -v pip3 >/dev/null 2>&1; then
-              pip3 install --quiet -r requirements.txt
-            fi
+            sudo -u oeis "$APP_DIR/.venv/bin/pip" install --quiet -r "$APP_DIR/requirements.txt"
 
             echo "==> Vérification du schéma SQLite (oeis.db)"
-            if [ -f "$APP_DIR/oeis.db" ] && [ -x "$APP_DIR/.venv/bin/python" ]; then
-              "$APP_DIR/.venv/bin/python" -c "import sqlite3, sys; sys.path.insert(0, 'src'); from markdown_generator import ensure_db_schema; conn = sqlite3.connect('oeis.db'); ensure_db_schema(conn); conn.close()"
-            fi
+            sudo -u oeis "$APP_DIR/.venv/bin/python" -c "import sqlite3, sys; sys.path.insert(0, '$APP_DIR/src'); from markdown_generator import ensure_db_schema; conn = sqlite3.connect('$APP_DIR/oeis.db'); ensure_db_schema(conn); conn.close()"
 
-            echo "==> Redémarrage du service systemd ($SERVICE_NAME)"
-            sudo systemctl restart "$SERVICE_NAME"
-            sudo systemctl is-active --quiet "$SERVICE_NAME"
-            echo "==> Service $SERVICE_NAME actif."
-        env:
-          VPS_APP_DIR: ${{ secrets.VPS_APP_DIR || vars.VPS_APP_DIR }}
-          VPS_SERVICE_NAME: ${{ secrets.VPS_SERVICE_NAME || vars.VPS_SERVICE_NAME }}
+            echo "==> Redémarrage de oeis.service"
+            sudo systemctl restart oeis.service
+            sudo systemctl is-active --quiet oeis.service
+            echo "==> oeis.service est actif."
+          EOF
 
       - name: Health check https://oeis.drgoulu.com
         run: |

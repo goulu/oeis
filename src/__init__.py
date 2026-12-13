@@ -2,7 +2,13 @@
 Package oeis : mini Encyclopedia of Integer Sequences en Python.
 """
 
-from goulib.containers import Sequence
+try:
+    from goulib.containers import Sequence
+except ImportError:
+    try:
+        from goulib.sequence import Sequence
+    except ImportError:
+        Sequence = None
 import os
 import sys
 
