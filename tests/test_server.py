@@ -410,6 +410,24 @@ class TestServerSequenceFlow(unittest.TestCase):
         plain_body = re.sub(r"<[^>]+>", "", body)
         self.assertIn("Table[n (11 n - 10), {n, 0, 50}]", plain_body)
 
+    def test_index_page_pagination_by_50(self):
+        from src.server import index_page
+        resp0 = index_page(offset=0, language="en")
+        self.assertEqual(resp0.status_code, 200)
+        html0 = resp0.body.decode("utf-8")
+        self.assertEqual(html0.count('<td class="col-id">'), 50)
+        self.assertIn("<strong>1–50</strong>", html0)
+        self.assertIn('href="/?offset=50"', html0)
+        self.assertNotIn("Sorted by last modification", html0)
+
+        resp50 = index_page(offset=50, language="fr")
+        self.assertEqual(resp50.status_code, 200)
+        html50 = resp50.body.decode("utf-8")
+        self.assertEqual(html50.count('<td class="col-id">'), 50)
+        self.assertIn("<strong>51–100</strong>", html50)
+        self.assertIn('href="/?language=french"', html50)
+        self.assertIn('href="/?offset=100&language=french"', html50)
+
 
 if __name__ == "__main__":
     unittest.main()

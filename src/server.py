@@ -666,6 +666,42 @@ def render_page(title: str, content_html: str, query: str = "", seq_id: str = ""
         .code-tabs-controls {{
             padding: 0 1rem 0.85rem 1rem;
         }}
+        .seq-pagination {{
+            display: inline-flex;
+            align-items: center;
+            gap: 0.35rem;
+            font-size: 0.85rem;
+        }}
+        .seq-pagination .page-btn {{
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            min-width: 1.9rem;
+            height: 1.8rem;
+            padding: 0 0.45rem;
+            border: 1px solid var(--border-color);
+            border-radius: 5px;
+            background: #ffffff;
+            color: var(--oeis-blue);
+            text-decoration: none;
+            font-weight: 600;
+            transition: background 0.15s, border-color 0.15s;
+        }}
+        .seq-pagination .page-btn:hover {{
+            background: #e6f0fa;
+            border-color: var(--oeis-blue);
+        }}
+        .seq-pagination .page-btn.disabled {{
+            opacity: 0.4;
+            pointer-events: none;
+            color: var(--text-muted);
+        }}
+        .seq-pagination .page-range {{
+            color: var(--text-muted);
+            padding: 0 0.35rem;
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+        }}
         .code-tabs-output {{
             margin-top: 0.5rem;
         }}
@@ -1096,49 +1132,51 @@ def render_page(title: str, content_html: str, query: str = "", seq_id: str = ""
 
 
 @app.get("/", response_class=HTMLResponse)
-def index_page(request: Request = None, language: str = None):
-    """Page d'accueil avec tableau des séquences, Link headers (RFC 8288), support i18n et Markdown."""
+def index_page(request: Request = None, language: str = None, offset: int = 0):
+    """Page d'accueil paginée par 50 séquences, Link headers (RFC 8288), support i18n et Markdown."""
     lang = resolve_language(request, language)
+    page_size = 50
+    offset = max(0, int(offset or 0))
 
     conn = get_db()
     cursor = conn.cursor()
-    cursor.execute("""
-        SELECT 
-            s.id, s.name, s.terms_preview, s.created_at as s_created_at,
-            i.created_at as i_created_at, i.definition_code
+    cursor.execute("SELECT COUNT(*) FROM sequences")
+    total_count = cursor.fetchone()[0]
+
+    last_offset = ((total_count - 1) // page_size) * page_size if total_count > 0 else 0
+    if offset > last_offset:
+        offset = last_offset
+
+    cursor.execute(
+        """
+        SELECT
+            s.id, s.name, s.terms_preview,
+            i.definition_code
         FROM sequences s
         LEFT JOIN implementations i ON s.current_implementation_id = i.id
-    """)
+        ORDER BY s.id ASC
+        LIMIT ? OFFSET ?
+        """,
+        (page_size, offset),
+    )
     rows = cursor.fetchall()
     conn.close()
 
     seq_list = []
     for r in rows:
         sid = r["id"]
-        dates = []
-        if r["s_created_at"]:
-            dates.append(str(r["s_created_at"]))
-        if r["i_created_at"]:
-            dates.append(str(r["i_created_at"]))
-        md_file = os.path.join(SEQUENCES_DIR, f"{sid}.md")
-        if os.path.exists(md_file):
-            dates.append(datetime.datetime.fromtimestamp(os.path.getmtime(md_file)).strftime("%Y-%m-%d %H:%M:%S"))
-        last_mod = max(dates) if dates else "1970-01-01 00:00:00"
-
-        raw_terms = [t.strip() for t in (r["terms_preview"] or "").split(",") if t.strip()]
+        raw_terms = [term.strip() for term in (r["terms_preview"] or "").split(",") if term.strip()]
         first_20 = ", ".join(raw_terms[:20])
         has_code = bool(r["definition_code"] and r["definition_code"].strip())
-
         seq_list.append({
             "id": sid,
             "name": r["name"] or "",
             "terms": first_20,
             "code": "S" if has_code else "",
-            "last_mod": last_mod,
         })
 
-    # Ordre chronologique inverse de dernière modification (ou création)
-    seq_list.sort(key=lambda x: (x["last_mod"], x["id"]), reverse=True)
+    start_idx = offset + 1 if seq_list else 0
+    end_idx = offset + len(seq_list)
 
     th_number = t("col_number", lang)
     th_title = t("col_title", lang)
@@ -1151,7 +1189,7 @@ def index_page(request: Request = None, language: str = None):
         if "text/markdown" in accept:
             md_lines = [
                 f"# {t('app_title', lang)}\n",
-                f"{len(seq_list)} {t('sequences_count_info', lang, count=len(seq_list))}\n",
+                f"{start_idx}-{end_idx} / {total_count}\n",
                 f"| {th_number} | {th_title} | {th_terms} | {th_code} |",
                 "| :--- | :--- | :--- | :---: |",
             ]
@@ -1164,6 +1202,43 @@ def index_page(request: Request = None, language: str = None):
                 media_type="text/markdown; charset=utf-8",
                 headers={"x-markdown-tokens": tokens}
             )
+
+    def _page_url(target_offset: int) -> str:
+        params = []
+        if target_offset > 0:
+            params.append(f"offset={target_offset}")
+        if lang != "en":
+            params.append(f"language={LANGUAGE_URL_PARAM[lang]}")
+        return "/?" + "&".join(params) if params else "/"
+
+    prev_offset = max(0, offset - page_size)
+    next_offset = min(last_offset, offset + page_size)
+    has_prev = offset > 0
+    has_next = (offset + page_size) < total_count
+
+    first_btn = (
+        f'<a href="{_page_url(0)}" class="page-btn" title="1–{min(page_size, total_count)}">&#171;</a>'
+        if has_prev else '<span class="page-btn disabled">&#171;</span>'
+    )
+    prev_btn = (
+        f'<a href="{_page_url(prev_offset)}" class="page-btn" title="-{page_size}">&#8249;</a>'
+        if has_prev else '<span class="page-btn disabled">&#8249;</span>'
+    )
+    next_btn = (
+        f'<a href="{_page_url(next_offset)}" class="page-btn" title="+{page_size}">&#8250;</a>'
+        if has_next else '<span class="page-btn disabled">&#8250;</span>'
+    )
+    last_btn = (
+        f'<a href="{_page_url(last_offset)}" class="page-btn" title="{last_offset + 1}–{total_count}">&#187;</a>'
+        if has_next else '<span class="page-btn disabled">&#187;</span>'
+    )
+    pagination_html = (
+        f'<nav class="seq-pagination" aria-label="Pagination">'
+        f'{first_btn}{prev_btn}'
+        f'<span class="page-range"><strong>{start_idx}–{end_idx}</strong> / {total_count}</span>'
+        f'{next_btn}{last_btn}'
+        f'</nav>'
+    )
 
     badge_title = t("code_badge_title", lang)
     rows_html = []
@@ -1181,9 +1256,9 @@ def index_page(request: Request = None, language: str = None):
 
     home_content = f"""
     <div class="sequence-card">
-        <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 1rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.5rem; flex-wrap: wrap; gap: 0.5rem;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.5rem; flex-wrap: wrap; gap: 0.5rem;">
             <h2 style="color: var(--oeis-blue); font-size: 1.3rem; font-weight: 700; margin: 0;">{t("sequences_heading", lang)}</h2>
-            <span style="color: var(--text-muted); font-size: 0.85rem;"><strong>{len(seq_list)}</strong> {t("sequences_count_info", lang, count=len(seq_list))}</span>
+            {pagination_html}
         </div>
         <div class="sequences-table-container">
             <table class="sequences-table">
@@ -1199,6 +1274,9 @@ def index_page(request: Request = None, language: str = None):
                     {"".join(rows_html)}
                 </tbody>
             </table>
+        </div>
+        <div style="display: flex; justify-content: flex-end; margin-top: 0.85rem; padding-top: 0.5rem; border-top: 1px solid var(--border-color);">
+            {pagination_html}
         </div>
     </div>
     """
