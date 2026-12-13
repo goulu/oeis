@@ -94,15 +94,55 @@ app = FastAPI(title="OEIS Python Clone", version="1.0.0")
 ROOT_DIR = os.path.dirname(SRC_DIR) if os.path.exists(os.path.join(os.path.dirname(SRC_DIR), 'oeis.db')) or os.path.exists(os.path.join(os.path.dirname(SRC_DIR), 'seq')) else SRC_DIR
 DB_PATH = os.path.join(ROOT_DIR, 'oeis.db')
 SEQUENCES_DIR = os.path.join(ROOT_DIR, 'seq')
+SCHEMA_SQL_PATH = os.path.join(ROOT_DIR, 'create.sql')
 search_engine = OEISSearchEngine(DB_PATH)
 
+# Système de péremption des pages générées :
+# - Toute page générée avant cette date (ou avant la dernière modification de create.sql)
+#   est automatiquement regénérée lors de sa première consultation.
+# - Toute page âgée de plus de PAGE_MAX_AGE_DAYS jours (1 mois) est également regénérée.
+PAGE_EXPIRATION_EPOCH = datetime.datetime(2026, 12, 13, 13, 55, 0, tzinfo=datetime.timezone.utc)
+PAGE_MAX_AGE_DAYS = 30
+_SCHEMA_INITIALIZED = False
 
+
+def get_schema_expiration_timestamp() -> float:
+    """Retourne l'horodatage (epoch UTC) au-delà duquel les pages .md doivent être regénérées."""
+    cutoff = PAGE_EXPIRATION_EPOCH.timestamp()
+    try:
+        if os.path.exists(SCHEMA_SQL_PATH):
+            cutoff = max(cutoff, os.path.getmtime(SCHEMA_SQL_PATH))
+    except OSError:
+        pass
+    return cutoff
+
+
+def is_sequence_page_stale(md_file_path: str, now_ts: float | None = None) -> bool:
+    """
+    Indique si le fichier Markdown d'une séquence est périmé et doit être regénéré :
+    - absent
+    - antérieur à la date de péremption / dernier changement de schéma (create.sql)
+    - âgé de plus de PAGE_MAX_AGE_DAYS jours (30 jours)
+    """
+    if not os.path.exists(md_file_path):
+        return True
+    try:
+        mtime = os.path.getmtime(md_file_path)
+    except OSError:
+        return True
+    if mtime < get_schema_expiration_timestamp():
+        return True
+    current_ts = datetime.datetime.now(datetime.timezone.utc).timestamp() if now_ts is None else now_ts
+    return (current_ts - mtime) > (PAGE_MAX_AGE_DAYS * 86400)
 
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    global _SCHEMA_INITIALIZED
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
     conn.row_factory = sqlite3.Row
-    ensure_db_schema(conn)
+    if not _SCHEMA_INITIALIZED:
+        ensure_db_schema(conn)
+        _SCHEMA_INITIALIZED = True
     return conn
 
 
@@ -2185,21 +2225,51 @@ def author_page(author_name: str, request: Request = None, language: str = None)
         raise HTTPException(status_code=404, detail="Author not found")
 
     conn = get_db()
+    rows = []
     try:
-        ensure_db_schema(conn)
         cur = conn.cursor()
-        rows = cur.execute(
-            """
-            SELECT i.sequence_id, s.name AS seq_name, i.language, i.author, i.code_date,
-                   i.code_type, i.definition_code, u.username
-            FROM implementations i
-            LEFT JOIN users u ON i.user_id = u.id
-            LEFT JOIN sequences s ON i.sequence_id = s.id
-            WHERE LOWER(i.author) = LOWER(?) OR LOWER(u.username) = LOWER(?)
-            ORDER BY i.sequence_id ASC, i.language ASC, i.id DESC
-            """,
-            (clean_author, clean_author),
-        ).fetchall()
+        impl_cols = {r[1] for r in cur.execute("PRAGMA table_info(implementations)").fetchall()}
+        if "code_type" not in impl_cols or "author" not in impl_cols:
+            ensure_db_schema(conn)
+            impl_cols = {r[1] for r in cur.execute("PRAGMA table_info(implementations)").fetchall()}
+
+        has_users = cur.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'"
+        ).fetchone() is not None
+
+        code_type_expr = "i.code_type" if "code_type" in impl_cols else "NULL AS code_type"
+        code_date_expr = "i.code_date" if "code_date" in impl_cols else "NULL AS code_date"
+        lang_expr = "i.language" if "language" in impl_cols else "'python' AS language"
+        author_expr = "i.author" if "author" in impl_cols else "NULL AS author"
+
+        if has_users and "author" in impl_cols:
+            rows = cur.execute(
+                f"""
+                SELECT i.sequence_id, s.name AS seq_name, {lang_expr}, {author_expr}, {code_date_expr},
+                       {code_type_expr}, i.definition_code, u.username
+                FROM implementations i
+                LEFT JOIN users u ON i.user_id = u.id
+                LEFT JOIN sequences s ON i.sequence_id = s.id
+                WHERE LOWER(COALESCE(i.author, '')) = LOWER(?) OR LOWER(COALESCE(u.username, '')) = LOWER(?)
+                ORDER BY i.sequence_id ASC, i.language ASC, i.id DESC
+                """,
+                (clean_author, clean_author),
+            ).fetchall()
+        elif "author" in impl_cols:
+            rows = cur.execute(
+                f"""
+                SELECT i.sequence_id, s.name AS seq_name, {lang_expr}, {author_expr}, {code_date_expr},
+                       {code_type_expr}, i.definition_code, NULL AS username
+                FROM implementations i
+                LEFT JOIN sequences s ON i.sequence_id = s.id
+                WHERE LOWER(COALESCE(i.author, '')) = LOWER(?)
+                ORDER BY i.sequence_id ASC, i.id DESC
+                """,
+                (clean_author,),
+            ).fetchall()
+    except Exception as e:
+        import logging
+        logging.exception("Error loading author page for %s: %s", clean_author, e)
     finally:
         conn.close()
 
@@ -2379,6 +2449,18 @@ def sequence_page(seq_id: str, request: Request = None, direct: bool = False, la
             </script>
             """
             return render_page(f"Sequence {sid} - Please wait", loading_html, seq_id=sid, lang=lang, request=request)
+
+    # Si le fichier Markdown existe déjà mais est périmé (changement de schéma ou > 30 jours),
+    # on le regénère à la volée pour mettre à jour la base (codes, types, comptes auteurs) et le .md.
+    if os.path.exists(md_file_path) and is_sequence_page_stale(md_file_path):
+        conn = get_db()
+        try:
+            generate_sequence_markdown(sid, conn=conn, output_dir=SEQUENCES_DIR)
+        except Exception as e:
+            import logging
+            logging.warning("Impossible de regénérer la page périmée %s : %s", sid, e)
+        finally:
+            conn.close()
 
     # Lecture du fichier Markdown
     with open(md_file_path, "r", encoding="utf-8") as f:

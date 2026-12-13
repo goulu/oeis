@@ -428,6 +428,41 @@ class TestServerSequenceFlow(unittest.TestCase):
         self.assertIn('href="/?language=french"', html50)
         self.assertIn('href="/?offset=100&language=french"', html50)
 
+    def test_sequence_page_expiration(self):
+        import datetime
+        import tempfile
+        from src.server import is_sequence_page_stale, PAGE_EXPIRATION_EPOCH, PAGE_MAX_AGE_DAYS
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            md_path = os.path.join(tmp_dir, "A343708.md")
+            # 1. Absent -> périmé
+            self.assertTrue(is_sequence_page_stale(md_path))
+
+            with open(md_path, "w", encoding="utf-8") as f:
+                f.write("# A343708\n")
+
+            # 2. Antérieur à PAGE_EXPIRATION_EPOCH -> périmé
+            old_ts = PAGE_EXPIRATION_EPOCH.timestamp() - 3600
+            os.utime(md_path, (old_ts, old_ts))
+            self.assertTrue(is_sequence_page_stale(md_path, now_ts=PAGE_EXPIRATION_EPOCH.timestamp() + 60))
+
+            # 3. Récent (après PAGE_EXPIRATION_EPOCH et < 30 jours) -> frais
+            fresh_ts = max(PAGE_EXPIRATION_EPOCH.timestamp(), datetime.datetime.now(datetime.timezone.utc).timestamp()) + 10
+            os.utime(md_path, (fresh_ts, fresh_ts))
+            self.assertFalse(is_sequence_page_stale(md_path, now_ts=fresh_ts + 3600))
+
+            # 4. Plus de 30 jours après sa génération -> périmé
+            after_month = fresh_ts + (PAGE_MAX_AGE_DAYS * 86400) + 60
+            self.assertTrue(is_sequence_page_stale(md_path, now_ts=after_month))
+
+    def test_author_page_unknown_author_returns_200(self):
+        from src.server import author_page
+        resp = author_page("Giorgos Kalogeropoulos", language="fr")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.body.decode("utf-8")
+        self.assertIn("Giorgos Kalogeropoulos", body)
+        self.assertIn("https://oeis.org/wiki/User:Giorgos_Kalogeropoulos", body)
+
 
 if __name__ == "__main__":
     unittest.main()
