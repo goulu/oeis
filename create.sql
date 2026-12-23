@@ -7,8 +7,19 @@ CREATE TABLE IF NOT EXISTS users (
     email VARCHAR(150) UNIQUE NOT NULL,
     password_hash VARCHAR(255) DEFAULT '',
     role VARCHAR(20) DEFAULT 'contributor', -- 'contributor', 'reviewer', 'admin'
+    bio_markdown TEXT DEFAULT '',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+-- 1b. Table des sessions utilisateurs
+CREATE TABLE IF NOT EXISTS sessions (
+    token VARCHAR(128) PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    expires_at TIMESTAMP NOT NULL,
+    FOREIGN KEY(user_id) REFERENCES users(id)
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
 
 -- 2. Table des séquences OEIS
 CREATE TABLE IF NOT EXISTS sequences (

@@ -463,6 +463,216 @@ class TestServerSequenceFlow(unittest.TestCase):
         self.assertIn("Giorgos Kalogeropoulos", body)
         self.assertIn("https://oeis.org/wiki/User:Giorgos_Kalogeropoulos", body)
 
+    def test_auth_profile_bio_and_program_crud(self):
+        import tempfile
+        import src.server as srv
+        from starlette.requests import Request
+        from fastapi import HTTPException
+
+        def _make_req(path: str = "/", cookie_token: str | None = None) -> Request:
+            headers = []
+            if cookie_token:
+                headers.append((b"cookie", f"{srv.SESSION_COOKIE_NAME}={cookie_token}".encode("utf-8")))
+            return Request({
+                "type": "http",
+                "method": "GET",
+                "path": path,
+                "headers": headers,
+                "query_string": b"",
+            })
+
+        def _extract_cookie(resp) -> str | None:
+            for k, v in resp.raw_headers:
+                if k.lower() == b"set-cookie":
+                    val = v.decode("utf-8")
+                    if val.startswith(f"{srv.SESSION_COOKIE_NAME}="):
+                        return val.split("=", 1)[1].split(";", 1)[0]
+            return None
+
+        orig_db = srv.DB_PATH
+        orig_init = srv._SCHEMA_INITIALIZED
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                srv.DB_PATH = os.path.join(tmp_dir, "test_auth.db")
+                srv._SCHEMA_INITIALIZED = False
+
+                # 1. Register user Alice
+                req0 = _make_req("/register")
+                reg_resp = srv.register_submit(
+                    req0, username="Alice Euler", email="alice@example.com",
+                    password="secret123", password_confirm="secret123", language="fr",
+                )
+                self.assertEqual(reg_resp.status_code, 303)
+                self.assertEqual(reg_resp.headers["location"], "/author/Alice%20Euler")
+                alice_token = _extract_cookie(reg_resp)
+                self.assertTrue(alice_token)
+
+                # 2. Logout & Login with email
+                logout_resp = srv.logout_submit(_make_req("/logout", alice_token))
+                self.assertEqual(logout_resp.status_code, 303)
+                self.assertIsNone(srv.get_current_user_from_request(_make_req("/", alice_token)))
+
+                login_resp = srv.login_submit(
+                    _make_req("/login"), login_id="alice@example.com",
+                    password="secret123", next="", language="fr",
+                )
+                self.assertEqual(login_resp.status_code, 303)
+                alice_token = _extract_cookie(login_resp)
+                self.assertIsNotNone(srv.get_current_user_from_request(_make_req("/", alice_token)))
+
+                # 3. Update personal page Markdown bio (with raw <script> sanitized)
+                bio_resp = srv.update_profile_bio(
+                    _make_req("/profile/bio", alice_token),
+                    bio_markdown="## À propos\n**Mathématicienne** <script>alert(1)</script>",
+                )
+                self.assertEqual(bio_resp.status_code, 303)
+
+                page_owner = srv.author_page("Alice Euler", request=_make_req("/author/Alice%20Euler", alice_token), language="fr")
+                html_owner = page_owner.body.decode("utf-8")
+                self.assertIn("<strong>Mathématicienne</strong>", html_owner)
+                self.assertNotIn("<script>alert(1)</script>", html_owner)
+                self.assertIn("Modifier ma page personnelle (Markdown)", html_owner)
+                self.assertIn("+ Ajouter un programme", html_owner)
+
+                # Anonymous visitor sees bio, NOT edit controls
+                page_anon = srv.author_page("Alice Euler", request=_make_req("/author/Alice%20Euler"), language="fr")
+                html_anon = page_anon.body.decode("utf-8")
+                self.assertIn("<strong>Mathématicienne</strong>", html_anon)
+                self.assertNotIn("Modifier ma page personnelle (Markdown)", html_anon)
+                self.assertNotIn("+ Ajouter un programme", html_anon)
+
+                # 4. Add a program for A000045
+                add_resp = srv.create_program_submit(
+                    _make_req("/programs/new", alice_token),
+                    sequence_id="45", prog_lang="python", code_type="nth_term",
+                    definition_code="def a(n):\n    return n", description="Test", language="fr",
+                )
+                self.assertEqual(add_resp.status_code, 303)
+
+                conn = srv.get_db()
+                impl_row = conn.execute("SELECT id, sequence_id, language, definition_code FROM implementations WHERE sequence_id = 'A000045'").fetchone()
+                conn.close()
+                self.assertIsNotNone(impl_row)
+                impl_id = impl_row["id"]
+                self.assertEqual(impl_row["definition_code"], "def a(n):\n    return n")
+
+                # 5. Edit own program
+                edit_resp = srv.edit_program_submit(
+                    impl_id, _make_req(f"/programs/{impl_id}/edit", alice_token),
+                    sequence_id="A000045", prog_lang="pari", code_type="nth_term",
+                    definition_code="a(n) = fibonacci(n)", description="Updated", language="fr",
+                )
+                self.assertEqual(edit_resp.status_code, 303)
+                conn = srv.get_db()
+                updated = conn.execute("SELECT language, definition_code FROM implementations WHERE id = ?", (impl_id,)).fetchone()
+                conn.close()
+                self.assertEqual(updated["language"], "pari")
+                self.assertEqual(updated["definition_code"], "a(n) = fibonacci(n)")
+
+                # 6. Another user (Bob) cannot edit or delete Alice's program (403)
+                bob_reg = srv.register_submit(
+                    _make_req("/register"), username="Bob Gauss", email="bob@example.com",
+                    password="secret456", password_confirm="secret456", language="fr",
+                )
+                bob_token = _extract_cookie(bob_reg)
+                with self.assertRaises(HTTPException) as ctx_edit:
+                    srv.edit_program_submit(
+                        impl_id, _make_req(f"/programs/{impl_id}/edit", bob_token),
+                        sequence_id="A000045", prog_lang="python", code_type="nth_term",
+                        definition_code="hacked", description="", language="fr",
+                    )
+                self.assertEqual(ctx_edit.exception.status_code, 403)
+
+                with self.assertRaises(HTTPException) as ctx_del:
+                    srv.delete_program_submit(impl_id, _make_req(f"/programs/{impl_id}/delete", bob_token))
+                self.assertEqual(ctx_del.exception.status_code, 403)
+
+                # 7. Alice deletes her own program
+                del_resp = srv.delete_program_submit(impl_id, _make_req(f"/programs/{impl_id}/delete", alice_token))
+                self.assertEqual(del_resp.status_code, 303)
+                conn = srv.get_db()
+                remaining = conn.execute("SELECT COUNT(*) FROM implementations WHERE id = ?", (impl_id,)).fetchone()[0]
+                conn.close()
+                self.assertEqual(remaining, 0)
+        finally:
+            srv.DB_PATH = orig_db
+            srv._SCHEMA_INITIALIZED = orig_init
+
+    def test_oeis_wiki_fallback_and_copy_to_bio_markdown(self):
+        import tempfile
+        from unittest.mock import patch
+        import src.server as srv
+        from starlette.requests import Request
+
+        sample_wiki_html = """
+        <div id="mw-content-text"><div class="mw-content-ltr mw-parser-output" lang="en" dir="ltr">
+        <p>I'm a computer scientist and <a href="/wiki/Frequency">OEIS contributor</a>.</p>
+        <ul><li>First item</li><li>Second <b>bold</b> item</li></ul>
+        </div><div class="printfooter">Retrieved from</div></div>
+        """
+        extracted = srv.extract_oeis_wiki_page_markdown(sample_wiki_html)
+        self.assertIsNotNone(extracted)
+        self.assertIn("[OEIS contributor](https://oeis.org/wiki/Frequency)", extracted)
+        self.assertIn("- First item", extracted)
+        self.assertIn("**bold**", extracted)
+        self.assertIsNone(srv.extract_oeis_wiki_page_markdown('<div class="noarticletext">empty</div>'))
+
+        def _make_req(path: str = "/", cookie_token: str | None = None) -> Request:
+            headers = []
+            if cookie_token:
+                headers.append((b"cookie", f"{srv.SESSION_COOKIE_NAME}={cookie_token}".encode("utf-8")))
+            return Request({"type": "http", "method": "GET", "path": path, "headers": headers, "query_string": b""})
+
+        def _extract_cookie(resp) -> str | None:
+            for k, v in resp.raw_headers:
+                if k.lower() == b"set-cookie":
+                    val = v.decode("utf-8")
+                    if val.startswith(f"{srv.SESSION_COOKIE_NAME}="):
+                        return val.split("=", 1)[1].split(";", 1)[0]
+            return None
+
+        orig_db = srv.DB_PATH
+        orig_init = srv._SCHEMA_INITIALIZED
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                srv.DB_PATH = os.path.join(tmp_dir, "test_oeis_bio.db")
+                srv._SCHEMA_INITIALIZED = False
+
+                reg = srv.register_submit(
+                    _make_req("/register"), username="Philippe Guglielmetti",
+                    email="philippe@example.com", password="secret123", password_confirm="secret123", language="fr",
+                )
+                token = _extract_cookie(reg)
+
+                with patch.object(srv, "fetch_oeis_user_wiki_markdown", return_value=extracted):
+                    # Anonymous visitor sees OEIS content, NOT copy button
+                    anon_html = srv.author_page("Philippe Guglielmetti", request=_make_req("/author/Philippe%20Guglielmetti"), language="fr").body.decode("utf-8")
+                    self.assertIn("OEIS contributor", anon_html)
+                    self.assertNotIn("copy from OEIS.org", anon_html)
+
+                    # Logged-in owner sees OEIS content AND "copy from OEIS.org" button
+                    owner_html = srv.author_page("Philippe Guglielmetti", request=_make_req("/author/Philippe%20Guglielmetti", token), language="fr").body.decode("utf-8")
+                    self.assertIn("OEIS contributor", owner_html)
+                    self.assertIn("copy from OEIS.org", owner_html)
+                    self.assertIn('action="/profile/bio/copy-oeis"', owner_html)
+
+                    # Clicking "copy from OEIS.org" persists it to bio_markdown
+                    copy_resp = srv.copy_profile_bio_from_oeis(_make_req("/profile/bio/copy-oeis", token))
+                    self.assertEqual(copy_resp.status_code, 303)
+
+                conn = srv.get_db()
+                saved_bio = conn.execute("SELECT bio_markdown FROM users WHERE username = 'Philippe Guglielmetti'").fetchone()[0]
+                conn.close()
+                self.assertEqual(saved_bio, extracted)
+
+                # Now bio_markdown is non-empty -> no longer shows OEIS fallback / copy button
+                after_html = srv.author_page("Philippe Guglielmetti", request=_make_req("/author/Philippe%20Guglielmetti", token), language="fr").body.decode("utf-8")
+                self.assertIn("OEIS contributor", after_html)
+                self.assertNotIn("copy from OEIS.org", after_html)
+        finally:
+            srv.DB_PATH = orig_db
+            srv._SCHEMA_INITIALIZED = orig_init
+
 
 if __name__ == "__main__":
     unittest.main()

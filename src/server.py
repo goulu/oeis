@@ -11,7 +11,11 @@ import json
 import sqlite3
 import datetime
 import html
+from html.parser import HTMLParser
+import time
 import urllib.parse
+import urllib.request
+import urllib.error
 import markdown
 from fastapi import FastAPI, HTTPException, Request, Form, Response
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, JSONResponse
@@ -79,6 +83,17 @@ from markdown_generator import (
     ensure_db_schema,
     extract_author_and_date,
     strip_comments_from_code,
+    normalize_seq_id,
+    classify_code_type,
+)
+from auth import (
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_DAYS,
+    authenticate_user,
+    create_session,
+    delete_session,
+    get_user_by_session,
+    register_user,
 )
 from search_engine import OEISSearchEngine
 from i18n import (
@@ -146,6 +161,198 @@ def get_db():
     return conn
 
 
+def get_current_user_from_request(request: Request | None) -> dict | None:
+    """Retourne l'utilisateur connecté d'après le cookie de session, ou None."""
+    if not request:
+        return None
+    try:
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+    except Exception:
+        return None
+    if not token:
+        return None
+    conn = get_db()
+    try:
+        return get_user_by_session(conn, token)
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+
+def _render_safe_user_markdown(md_text: str) -> str:
+    """Convertit un contenu Markdown utilisateur en HTML sans autoriser de balises HTML brutes."""
+    if not md_text or not md_text.strip():
+        return ""
+    # Échappe les balises HTML brutes tout en préservant les citations Markdown (`> `)
+    escaped = re.sub(r"<([a-zA-Z/!?][^>]*)>", lambda m: f"&lt;{m.group(1)}&gt;", md_text)
+    return markdown.markdown(escaped, extensions=["fenced_code", "tables"])
+
+
+_OEIS_USER_PAGE_CACHE: dict[str, tuple[float, str | None]] = {}
+_OEIS_USER_PAGE_CACHE_TTL = 3600.0
+
+
+class _OeisWikiHtmlToMarkdown(HTMLParser):
+    """Convertit le fragment HTML `.mw-parser-output` d'une page User: d'oeis.org en Markdown propre."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._link_stack: list[tuple[str, list[str]]] = []
+        self._list_stack: list[str] = []
+        self._in_pre = False
+        self._skip_depth = 0
+
+    def _emit(self, text: str) -> None:
+        if self._skip_depth > 0:
+            return
+        if self._link_stack:
+            self._link_stack[-1][1].append(text)
+        else:
+            self.parts.append(text)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        attr_map = dict(attrs)
+        cls = attr_map.get("class") or ""
+        if tag in ("script", "style", "noscript") or "mw-editsection" in cls or "toc" in cls.split():
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            level = int(tag[1])
+            self._emit(f"\n\n{'#' * level} ")
+        elif tag == "p":
+            self._emit("\n\n")
+        elif tag == "br":
+            self._emit("  \n")
+        elif tag in ("ul", "ol"):
+            self._list_stack.append(tag)
+            self._emit("\n")
+        elif tag == "li":
+            indent = "  " * max(0, len(self._list_stack) - 1)
+            bullet = "1. " if (self._list_stack and self._list_stack[-1] == "ol") else "- "
+            self._emit(f"\n{indent}{bullet}")
+        elif tag in ("b", "strong"):
+            self._emit("**")
+        elif tag in ("i", "em"):
+            self._emit("*")
+        elif tag == "code" and not self._in_pre:
+            self._emit("`")
+        elif tag == "pre":
+            self._in_pre = True
+            self._emit("\n\n```\n")
+        elif tag == "blockquote":
+            self._emit("\n\n> ")
+        elif tag == "a":
+            href = (attr_map.get("href") or "").strip()
+            if href.startswith("/"):
+                href = f"https://oeis.org{href}"
+            self._link_stack.append((href, []))
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if self._skip_depth > 0:
+            if tag in ("script", "style", "noscript", "span", "div"):
+                self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if tag in ("h1", "h2", "h3", "h4", "h5", "h6", "p", "blockquote"):
+            self._emit("\n")
+        elif tag in ("ul", "ol"):
+            if self._list_stack:
+                self._list_stack.pop()
+            self._emit("\n")
+        elif tag in ("b", "strong"):
+            self._emit("**")
+        elif tag in ("i", "em"):
+            self._emit("*")
+        elif tag == "code" and not self._in_pre:
+            self._emit("`")
+        elif tag == "pre":
+            self._in_pre = False
+            self._emit("\n```\n\n")
+        elif tag == "a" and self._link_stack:
+            href, buf = self._link_stack.pop()
+            label = "".join(buf).strip()
+            if href and label:
+                if label == href:
+                    self._emit(href)
+                else:
+                    self._emit(f"[{label}]({href})")
+            elif label:
+                self._emit(label)
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        if not self._in_pre:
+            data = data.replace("\xa0", " ")
+        self._emit(data)
+
+    def get_markdown(self) -> str:
+        raw = "".join(self.parts)
+        raw = re.sub(r"[ \t]+\n", "\n", raw)
+        raw = re.sub(r"\n{3,}", "\n\n", raw)
+        return raw.strip()
+
+
+def extract_oeis_wiki_page_markdown(page_html: str) -> str | None:
+    """Extrait et convertit en Markdown le corps `.mw-parser-output` d'une page HTML OeisWiki."""
+    if not page_html or "noarticletext" in page_html:
+        return None
+    m_start = re.search(r'<div[^>]*class="[^"]*mw-parser-output[^"]*"[^>]*>', page_html, re.IGNORECASE)
+    if not m_start:
+        return None
+    fragment = page_html[m_start.end():]
+    # Coupe avant printfooter / catlinks / fin du contenu MediaWiki
+    for marker in ('<div class="printfooter"', '<div id="catlinks"', '<!-- end content -->'):
+        idx = fragment.find(marker)
+        if idx != -1:
+            fragment = fragment[:idx]
+            break
+    # Retire le dernier </div> fermant mw-parser-output si présent
+    fragment = re.sub(r"</div>\s*$", "", fragment.strip())
+    parser = _OeisWikiHtmlToMarkdown()
+    parser.feed(fragment)
+    md = parser.get_markdown()
+    return md if md else None
+
+
+def fetch_oeis_user_wiki_markdown(display_name: str, timeout: int = 5, force_refresh: bool = False) -> str | None:
+    """
+    Télécharge la page officielle https://oeis.org/wiki/User:<Nom> si elle existe
+    et retourne son contenu converti en Markdown (ou None si inexistante / inaccessible).
+    """
+    clean = (display_name or "").strip()
+    if not clean:
+        return None
+    user_slug = "_".join(clean.split())
+    now = time.time()
+    if not force_refresh and user_slug in _OEIS_USER_PAGE_CACHE:
+        cached_ts, cached_md = _OEIS_USER_PAGE_CACHE[user_slug]
+        if (now - cached_ts) < _OEIS_USER_PAGE_CACHE_TTL:
+            return cached_md
+
+    url = f"https://oeis.org/wiki/User:{urllib.parse.quote(user_slug, safe='._-')}"
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; OEIS-Clone/1.0)"},
+    )
+    md_content: str | None = None
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) == 200:
+                body = resp.read().decode("utf-8", errors="replace")
+                md_content = extract_oeis_wiki_page_markdown(body)
+    except Exception:
+        md_content = None
+
+    _OEIS_USER_PAGE_CACHE[user_slug] = (now, md_content)
+    return md_content
+
+
 def render_page(title: str, content_html: str, query: str = "", seq_id: str = "", lang: str = "en", request: Request = None) -> str:
     """Génère le gabarit HTML complet avec le design moderne inspiré d'OEIS et support multilingue."""
     if request is not None and lang == "en":
@@ -155,12 +362,43 @@ def render_page(title: str, content_html: str, query: str = "", seq_id: str = ""
         current_url = str(request.url) if request else "/"
     except Exception:
         current_url = "/"
+    lang_flags = {
+        "en": '<svg class="lang-flag" viewBox="0 0 60 36" width="22" height="15" aria-hidden="true"><clipPath id="uk"><rect width="60" height="36" rx="3"/></clipPath><g clip-path="url(#uk)"><rect width="60" height="36" fill="#012169"/><path d="M0,0 L60,36 M60,0 L0,36" stroke="#fff" stroke-width="7"/><path d="M0,0 L60,36 M60,0 L0,36" stroke="#C8102E" stroke-width="4"/><path d="M30,0 V36 M0,18 H60" stroke="#fff" stroke-width="11"/><path d="M30,0 V36 M0,18 H60" stroke="#C8102E" stroke-width="6"/></g></svg>',
+        "fr": '<svg class="lang-flag" viewBox="0 0 60 36" width="22" height="15" aria-hidden="true"><clipPath id="fr"><rect width="60" height="36" rx="3"/></clipPath><g clip-path="url(#fr)"><rect width="20" height="36" fill="#002395"/><rect x="20" width="20" height="36" fill="#fff"/><rect x="40" width="20" height="36" fill="#ED2939"/></g></svg>',
+        "de": '<svg class="lang-flag" viewBox="0 0 60 36" width="22" height="15" aria-hidden="true"><clipPath id="de"><rect width="60" height="36" rx="3"/></clipPath><g clip-path="url(#de)"><rect width="60" height="12" fill="#000"/><rect y="12" width="60" height="12" fill="#DD0000"/><rect y="24" width="60" height="12" fill="#FFCE00"/></g></svg>',
+        "es": '<svg class="lang-flag" viewBox="0 0 60 36" width="22" height="15" aria-hidden="true"><clipPath id="es"><rect width="60" height="36" rx="3"/></clipPath><g clip-path="url(#es)"><rect width="60" height="9" fill="#AA151B"/><rect y="9" width="60" height="18" fill="#F1BF00"/><rect y="27" width="60" height="9" fill="#AA151B"/></g></svg>',
+    }
     lang_links = []
     for code in ("en", "fr", "de", "es"):
         is_active = " active" if code == lang else ""
         href = build_language_switch_url(current_url, code)
-        lang_links.append(f'<a href="{href}" class="lang-link{is_active}">{LANGUAGE_NAMES[code]}</a>')
+        label = LANGUAGE_NAMES[code]
+        lang_links.append(
+            f'<a href="{href}" class="lang-link{is_active}" title="{label}" aria-label="{label}">{lang_flags[code]}</a>'
+        )
     lang_selector_html = f'<div class="lang-selector">{"".join(lang_links)}</div>'
+
+    current_user = get_current_user_from_request(request)
+    if current_user:
+        user_url = "/author/" + urllib.parse.quote(current_user["username"], safe="")
+        logout_label = "Déconnexion" if lang == "fr" else "Log out"
+        auth_nav_html = (
+            f'<div class="auth-nav">'
+            f'<a href="{user_url}" class="auth-link auth-user">&#128100; {html.escape(current_user["username"])}</a>'
+            f'<form action="/logout" method="POST" style="display:inline;margin:0;">'
+            f'<button type="submit" class="auth-link auth-logout">{logout_label}</button>'
+            f'</form>'
+            f'</div>'
+        )
+    else:
+        login_label = "Connexion" if lang == "fr" else "Log in"
+        register_label = "Inscription" if lang == "fr" else "Register"
+        auth_nav_html = (
+            f'<div class="auth-nav">'
+            f'<a href="/login" class="auth-link">{login_label}</a>'
+            f'<a href="/register" class="auth-link auth-primary">{register_label}</a>'
+            f'</div>'
+        )
 
     lang_hidden = f'<input type="hidden" name="language" value="{LANGUAGE_URL_PARAM.get(lang, lang)}">' if lang != "en" else ""
     hints_url = f"/hints.html?language={LANGUAGE_URL_PARAM.get(lang, lang)}" if lang != "en" else "/hints.html"
@@ -260,27 +498,35 @@ def render_page(title: str, content_html: str, query: str = "", seq_id: str = ""
         }}
 
         .lang-link {{
-            padding: 0.2rem 0.55rem;
-            border-radius: 4px;
-            color: var(--primary);
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            padding: 0.22rem 0.28rem;
+            border-radius: 5px;
             text-decoration: none;
-            font-weight: 500;
-            background: rgba(255, 255, 255, 0.7);
+            background: rgba(255, 255, 255, 0.75);
             border: 1px solid #bfdbfe;
             transition: all 0.15s ease;
+            opacity: 0.78;
         }}
 
         .lang-link:hover {{
             background: #dbeafe;
-            color: var(--oeis-blue);
+            border-color: var(--oeis-blue);
+            opacity: 1;
             text-decoration: none;
         }}
 
         .lang-link.active {{
-            background: var(--oeis-blue);
-            color: white;
-            border-color: var(--oeis-blue);
-            font-weight: 700;
+            background: #ffffff;
+            border: 2px solid var(--oeis-blue);
+            opacity: 1;
+            box-shadow: 0 0 0 1px rgba(3, 79, 132, 0.2);
+        }}
+
+        .lang-flag {{
+            display: block;
+            border-radius: 2px;
         }}
 
         /* Search Bar */
@@ -987,6 +1233,181 @@ def render_page(title: str, content_html: str, query: str = "", seq_id: str = ""
             border-top: 1px solid var(--border-color);
             margin-top: 3rem;
         }}
+
+        /* Auth & Profile / Program Forms */
+        .header-right {{
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+            flex-wrap: wrap;
+        }}
+        .auth-nav {{
+            display: flex;
+            align-items: center;
+            gap: 0.4rem;
+        }}
+        .auth-link {{
+            display: inline-flex;
+            align-items: center;
+            gap: 0.3rem;
+            padding: 0.25rem 0.65rem;
+            border-radius: 5px;
+            font-size: 0.82rem;
+            font-weight: 600;
+            text-decoration: none;
+            color: var(--oeis-blue);
+            background: rgba(255, 255, 255, 0.85);
+            border: 1px solid #bfdbfe;
+            cursor: pointer;
+            font-family: inherit;
+        }}
+        .auth-link:hover {{
+            background: #dbeafe;
+            text-decoration: none;
+        }}
+        .auth-link.auth-primary {{
+            background: var(--oeis-blue);
+            color: #ffffff;
+            border-color: var(--oeis-blue);
+        }}
+        .auth-link.auth-primary:hover {{
+            background: #02365c;
+            color: #ffffff;
+        }}
+        .auth-link.auth-logout {{
+            color: #b91c1c;
+            border-color: #fecaca;
+        }}
+        .auth-link.auth-logout:hover {{
+            background: #fee2e2;
+        }}
+        .auth-card {{
+            max-width: 460px;
+            margin: 2rem auto;
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 10px;
+            padding: 2rem;
+            box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+        }}
+        .program-form-card {{
+            max-width: 780px;
+            margin: 1.5rem auto;
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 10px;
+            padding: 1.75rem 2rem;
+        }}
+        .form-group {{
+            margin-bottom: 1rem;
+        }}
+        .form-group label {{
+            display: block;
+            font-size: 0.88rem;
+            font-weight: 600;
+            color: var(--text-main);
+            margin-bottom: 0.3rem;
+        }}
+        .form-control {{
+            width: 100%;
+            padding: 0.55rem 0.75rem;
+            border: 1px solid var(--border-color);
+            border-radius: 6px;
+            font-size: 0.92rem;
+            font-family: inherit;
+            background: #ffffff;
+            color: var(--text-main);
+        }}
+        .form-control:focus {{
+            outline: none;
+            border-color: var(--oeis-blue);
+            box-shadow: 0 0 0 2px rgba(3, 79, 132, 0.15);
+        }}
+        .form-control-code {{
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            min-height: 180px;
+            line-height: 1.45;
+        }}
+        .form-error {{
+            background: #fef2f2;
+            border: 1px solid #fecaca;
+            color: #b91c1c;
+            padding: 0.6rem 0.9rem;
+            border-radius: 6px;
+            margin-bottom: 1rem;
+            font-size: 0.88rem;
+        }}
+        .btn-primary {{
+            display: inline-flex;
+            align-items: center;
+            gap: 0.35rem;
+            padding: 0.5rem 1.1rem;
+            background: var(--oeis-blue);
+            color: #ffffff;
+            border: none;
+            border-radius: 6px;
+            font-size: 0.9rem;
+            font-weight: 600;
+            cursor: pointer;
+            text-decoration: none;
+        }}
+        .btn-primary:hover {{
+            background: #02365c;
+            color: #ffffff;
+        }}
+        .btn-secondary {{
+            display: inline-flex;
+            align-items: center;
+            gap: 0.3rem;
+            padding: 0.35rem 0.75rem;
+            background: #f1f5f9;
+            color: var(--text-main);
+            border: 1px solid var(--border-color);
+            border-radius: 5px;
+            font-size: 0.82rem;
+            font-weight: 600;
+            cursor: pointer;
+            text-decoration: none;
+        }}
+        .btn-secondary:hover {{
+            background: #e2e8f0;
+        }}
+        .btn-danger {{
+            display: inline-flex;
+            align-items: center;
+            gap: 0.3rem;
+            padding: 0.35rem 0.75rem;
+            background: #fef2f2;
+            color: #b91c1c;
+            border: 1px solid #fecaca;
+            border-radius: 5px;
+            font-size: 0.82rem;
+            font-weight: 600;
+            cursor: pointer;
+            text-decoration: none;
+        }}
+        .btn-danger:hover {{
+            background: #fee2e2;
+        }}
+        .author-bio-card {{
+            background: var(--bg-card);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 1.25rem 1.5rem;
+            margin-bottom: 1.5rem;
+        }}
+        .author-actions-bar {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.5rem;
+            align-items: center;
+        }}
+        .author-code-actions {{
+            display: flex;
+            gap: 0.4rem;
+            align-items: center;
+            margin-top: 0.6rem;
+        }}
     </style>
 </head>
 <body>
@@ -999,7 +1420,10 @@ def render_page(title: str, content_html: str, query: str = "", seq_id: str = ""
                     <span>{t("app_subtitle", lang)}</span>
                 </div>
             </a>
-            {lang_selector_html}
+            <div class="header-right">
+                {lang_selector_html}
+                {auth_nav_html}
+            </div>
         </div>
         <div class="search-container">
             <form action="/search" method="GET" class="search-form" toolname="oeis_search" tooldescription="{t('search_tool_desc', lang)}">
@@ -1770,9 +2194,9 @@ def highlight_code_block(code: str, lang: str) -> str:
 
 
 def _load_sequence_impl_metadata(sid: str) -> dict:
-    """Charge depuis SQLite les métadonnées (auteur, date) des implémentations d'une séquence."""
-    meta = {"python_main": (None, None), "by_lang_code": {}}
-    if not sid or not os.path.exists(DEFAULT_DB_PATH):
+    """Charge depuis SQLite les métadonnées (auteur, date) et les programmes soumis par les utilisateurs."""
+    meta = {"python_main": (None, None), "by_lang_code": {}, "user_submitted": []}
+    if not sid or not os.path.exists(DB_PATH):
         return meta
     conn = None
     try:
@@ -1780,7 +2204,7 @@ def _load_sequence_impl_metadata(sid: str) -> dict:
         cur = conn.cursor()
         row = cur.execute(
             """
-            SELECT i.author, i.code_date, u.username
+            SELECT s.current_implementation_id, i.author, i.code_date, u.username
             FROM sequences s
             JOIN implementations i ON s.current_implementation_id = i.id
             LEFT JOIN users u ON i.user_id = u.id
@@ -1788,20 +2212,26 @@ def _load_sequence_impl_metadata(sid: str) -> dict:
             """,
             (sid,),
         ).fetchone()
+        current_impl_id = row["current_implementation_id"] if row else None
         if row:
             meta["python_main"] = (row["author"] or row["username"], row["code_date"])
         rows = cur.execute(
             """
-            SELECT language, author, code_date, definition_code
+            SELECT id, user_id, language, author, code_date, definition_code, description
             FROM implementations
             WHERE sequence_id = ?
             """,
             (sid,),
         ).fetchall()
         for r in rows:
-            key = ((r["language"] or "").strip().lower(), (r["definition_code"] or "").strip())
+            lang_key = (r["language"] or "").strip().lower()
+            code_val = (r["definition_code"] or "").strip()
+            key = (lang_key, code_val)
             if r["author"] or r["code_date"]:
                 meta["by_lang_code"][key] = (r["author"], r["code_date"])
+            desc = (r["description"] or "")
+            if code_val and r["user_id"] != 1 and r["id"] != current_impl_id and "from .seq" not in desc:
+                meta["user_submitted"].append((lang_key, code_val, r["author"], r["code_date"]))
     except Exception:
         pass
     finally:
@@ -1968,6 +2398,28 @@ def render_sequence_markdown_to_html(md_text: str, sid: str, lang: str = "en") -
         return "\n\n"
 
     working_md = section_re.sub(collect_section, md_text)
+
+    # Inclure également les programmes ajoutés en base par les utilisateurs enregistrés
+    # qui ne figurent pas encore dans le fichier .md d'origine
+    if db_meta and db_meta.get("user_submitted"):
+        existing_keys = {
+            (("python" if t_item["lang"] == "sequence" else t_item["lang"]).strip().lower(), t_item["code"].strip())
+            for t_item in extracted_tabs
+        }
+        for db_lang, db_code, db_author, db_date in db_meta["user_submitted"]:
+            if not db_code or (db_lang, db_code) in existing_keys:
+                continue
+            tab_lang = "sequence" if (db_lang in ("python", "py") and "Sequence(" in db_code) else db_lang
+            extracted_tabs.append({
+                "label": "Python (Sequence)" if tab_lang == "sequence" else db_lang.capitalize(),
+                "lang": tab_lang,
+                "code": db_code,
+                "author": db_author,
+                "code_date": db_date,
+            })
+            existing_keys.add((db_lang, db_code))
+        if extracted_tabs and not replaced_first:
+            working_md = working_md + f"\n\n{placeholder}\n\n"
 
     def repl_fenced(m):
         nonlocal has_sequence_widget
@@ -2212,11 +2664,503 @@ def api_create_and_serve(seq_id: str):
         conn.close()
 
 
+SUPPORTED_PROGRAM_LANGUAGES = [
+    ("python", "Python"),
+    ("maple", "Maple"),
+    ("mathematica", "Mathematica"),
+    ("pari", "PARI/GP"),
+    ("sagemath", "SageMath"),
+    ("magma", "Magma"),
+    ("maxima", "Maxima"),
+    ("haskell", "Haskell"),
+    ("julia", "Julia"),
+    ("gap", "GAP"),
+    ("scala", "Scala"),
+    ("c", "C"),
+    ("cpp", "C++"),
+    ("rust", "Rust"),
+    ("go", "Go"),
+    ("javascript", "JavaScript"),
+    ("matlab", "MATLAB / Octave"),
+    ("r", "R"),
+]
+
+
+def _render_login_form(lang: str, request: Request | None, error: str = "", login_val: str = "", next_url: str = "") -> HTMLResponse:
+    is_fr = lang == "fr"
+    title = "Connexion" if is_fr else "Log in"
+    err_html = f'<div class="form-error">{html.escape(error)}</div>' if error else ""
+    next_input = f'<input type="hidden" name="next" value="{html.escape(next_url)}">' if next_url else ""
+    content = f"""
+    <div class="auth-card">
+        <h2 style="color: var(--oeis-blue); margin-bottom: 1rem;">&#128274; {title}</h2>
+        {err_html}
+        <form method="POST" action="/login">
+            {next_input}
+            <div class="form-group">
+                <label for="login_id">{"Nom d'utilisateur ou email" if is_fr else "Username or email"}</label>
+                <input type="text" id="login_id" name="login_id" value="{html.escape(login_val)}" required class="form-control" autofocus>
+            </div>
+            <div class="form-group">
+                <label for="password">{"Mot de passe" if is_fr else "Password"}</label>
+                <input type="password" id="password" name="password" required class="form-control">
+            </div>
+            <button type="submit" class="btn-primary" style="width: 100%; justify-content: center;">{title}</button>
+        </form>
+        <p style="margin-top: 1rem; font-size: 0.88rem; color: var(--text-muted); text-align: center;">
+            {"Pas encore de compte ?" if is_fr else "No account yet?"}
+            <a href="/register">{"Créer un compte" if is_fr else "Register"}</a>
+        </p>
+    </div>
+    """
+    return HTMLResponse(content=render_page(title, content, lang=lang, request=request))
+
+
+def _render_register_form(lang: str, request: Request | None, error: str = "", username: str = "", email: str = "") -> HTMLResponse:
+    is_fr = lang == "fr"
+    title = "Inscription" if is_fr else "Register"
+    err_html = f'<div class="form-error">{html.escape(error)}</div>' if error else ""
+    content = f"""
+    <div class="auth-card">
+        <h2 style="color: var(--oeis-blue); margin-bottom: 1rem;">&#128100; {title}</h2>
+        {err_html}
+        <form method="POST" action="/register">
+            <div class="form-group">
+                <label for="username">{"Nom d'utilisateur" if is_fr else "Username"}</label>
+                <input type="text" id="username" name="username" value="{html.escape(username)}" required minlength="2" maxlength="80" class="form-control" autofocus>
+            </div>
+            <div class="form-group">
+                <label for="email">{"Adresse email" if is_fr else "Email address"}</label>
+                <input type="email" id="email" name="email" value="{html.escape(email)}" required class="form-control">
+            </div>
+            <div class="form-group">
+                <label for="password">{"Mot de passe (6 caractères min.)" if is_fr else "Password (min. 6 characters)"}</label>
+                <input type="password" id="password" name="password" required minlength="6" class="form-control">
+            </div>
+            <div class="form-group">
+                <label for="password_confirm">{"Confirmer le mot de passe" if is_fr else "Confirm password"}</label>
+                <input type="password" id="password_confirm" name="password_confirm" required minlength="6" class="form-control">
+            </div>
+            <button type="submit" class="btn-primary" style="width: 100%; justify-content: center;">{"Créer mon compte" if is_fr else "Create account"}</button>
+        </form>
+        <p style="margin-top: 1rem; font-size: 0.88rem; color: var(--text-muted); text-align: center;">
+            {"Déjà inscrit ?" if is_fr else "Already registered?"}
+            <a href="/login">{"Se connecter" if is_fr else "Log in"}</a>
+        </p>
+    </div>
+    """
+    return HTMLResponse(content=render_page(title, content, lang=lang, request=request))
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page(request: Request = None, language: str = None, next: str = ""):
+    lang = resolve_language(request, language)
+    return _render_login_form(lang, request, next_url=next)
+
+
+@app.post("/login", response_class=HTMLResponse)
+def login_submit(
+    request: Request,
+    login_id: str = Form(...),
+    password: str = Form(...),
+    next: str = Form(""),
+    language: str = None,
+):
+    lang = resolve_language(request, language)
+    conn = get_db()
+    try:
+        user = authenticate_user(conn, login_id, password)
+        if not user:
+            err = "Identifiants invalides." if lang == "fr" else "Invalid username/email or password."
+            return _render_login_form(lang, request, error=err, login_val=login_id, next_url=next)
+        token = create_session(conn, user["id"])
+    finally:
+        conn.close()
+
+    target = next if (next and next.startswith("/") and not next.startswith("//")) else ("/author/" + urllib.parse.quote(user["username"], safe=""))
+    resp = RedirectResponse(url=target, status_code=303)
+    resp.set_cookie(
+        SESSION_COOKIE_NAME,
+        token,
+        max_age=SESSION_TTL_DAYS * 86400,
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+    return resp
+
+
+@app.get("/register", response_class=HTMLResponse)
+def register_page(request: Request = None, language: str = None):
+    lang = resolve_language(request, language)
+    return _render_register_form(lang, request)
+
+
+@app.post("/register", response_class=HTMLResponse)
+def register_submit(
+    request: Request,
+    username: str = Form(...),
+    email: str = Form(...),
+    password: str = Form(...),
+    password_confirm: str = Form(...),
+    language: str = None,
+):
+    lang = resolve_language(request, language)
+    is_fr = lang == "fr"
+    if password != password_confirm:
+        err = "Les mots de passe ne correspondent pas." if is_fr else "Passwords do not match."
+        return _render_register_form(lang, request, error=err, username=username, email=email)
+
+    err_messages = {
+        "invalid_username": "Nom d'utilisateur invalide (2 à 80 caractères, sans '/')." if is_fr else "Invalid username (2-80 characters, no '/').",
+        "invalid_email": "Adresse email invalide." if is_fr else "Invalid email address.",
+        "weak_password": "Le mot de passe doit contenir au moins 6 caractères." if is_fr else "Password must be at least 6 characters.",
+        "username_taken": "Ce nom d'utilisateur est déjà pris." if is_fr else "This username is already taken.",
+        "email_taken": "Cette adresse email est déjà utilisée." if is_fr else "This email address is already registered.",
+    }
+
+    conn = get_db()
+    try:
+        user, err_code = register_user(conn, username, email, password)
+        if err_code:
+            return _render_register_form(lang, request, error=err_messages.get(err_code, err_code), username=username, email=email)
+        token = create_session(conn, user["id"])
+    finally:
+        conn.close()
+
+    resp = RedirectResponse(url="/author/" + urllib.parse.quote(user["username"], safe=""), status_code=303)
+    resp.set_cookie(
+        SESSION_COOKIE_NAME,
+        token,
+        max_age=SESSION_TTL_DAYS * 86400,
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+    return resp
+
+
+@app.post("/logout")
+def logout_submit(request: Request):
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    if token:
+        conn = get_db()
+        try:
+            delete_session(conn, token)
+        finally:
+            conn.close()
+    resp = RedirectResponse(url="/", status_code=303)
+    resp.delete_cookie(SESSION_COOKIE_NAME, path="/")
+    return resp
+
+
+@app.post("/profile/bio")
+def update_profile_bio(request: Request, bio_markdown: str = Form("")):
+    current_user = get_current_user_from_request(request)
+    if not current_user:
+        return RedirectResponse(url="/login", status_code=303)
+    conn = get_db()
+    try:
+        conn.execute("UPDATE users SET bio_markdown = ? WHERE id = ?", (bio_markdown, current_user["id"]))
+        conn.commit()
+    finally:
+        conn.close()
+    return RedirectResponse(url="/author/" + urllib.parse.quote(current_user["username"], safe=""), status_code=303)
+
+
+@app.post("/profile/bio/copy-oeis")
+def copy_profile_bio_from_oeis(request: Request):
+    """Copie le contenu de la page officielle oeis.org/wiki/User:<username> dans users.bio_markdown."""
+    current_user = get_current_user_from_request(request)
+    if not current_user:
+        return RedirectResponse(url="/login", status_code=303)
+    oeis_md = fetch_oeis_user_wiki_markdown(current_user["username"], force_refresh=True)
+    if oeis_md:
+        conn = get_db()
+        try:
+            conn.execute("UPDATE users SET bio_markdown = ? WHERE id = ?", (oeis_md, current_user["id"]))
+            conn.commit()
+        finally:
+            conn.close()
+    return RedirectResponse(url="/author/" + urllib.parse.quote(current_user["username"], safe=""), status_code=303)
+
+
+def _render_program_form(
+    lang: str,
+    request: Request | None,
+    action_url: str,
+    heading: str,
+    submit_label: str,
+    seq_id: str = "",
+    prog_lang: str = "python",
+    code_type: str = "nth_term",
+    definition_code: str = "",
+    description: str = "",
+    error: str = "",
+    lock_seq_id: bool = False,
+    cancel_url: str = "/",
+) -> HTMLResponse:
+    is_fr = lang == "fr"
+    err_html = f'<div class="form-error">{html.escape(error)}</div>' if error else ""
+    lang_options = []
+    seen_langs = set()
+    for val, lbl in SUPPORTED_PROGRAM_LANGUAGES:
+        seen_langs.add(val)
+        sel = " selected" if val == prog_lang else ""
+        lang_options.append(f'<option value="{html.escape(val)}"{sel}>{html.escape(lbl)}</option>')
+    if prog_lang and prog_lang not in seen_langs:
+        lang_options.append(f'<option value="{html.escape(prog_lang)}" selected>{html.escape(prog_lang.capitalize())}</option>')
+
+    sel_nth = " selected" if code_type == "nth_term" else ""
+    sel_elems = " selected" if code_type == "sequence_elements" else ""
+    readonly_attr = " readonly" if lock_seq_id else ""
+
+    content = f"""
+    <div class="program-form-card">
+        <h2 style="color: var(--oeis-blue); margin-bottom: 1rem;">{html.escape(heading)}</h2>
+        {err_html}
+        <form method="POST" action="{html.escape(action_url)}">
+            <div class="form-group">
+                <label for="sequence_id">{"Suite OEIS (ex: A000045)" if is_fr else "OEIS Sequence (e.g. A000045)"}</label>
+                <input type="text" id="sequence_id" name="sequence_id" value="{html.escape(seq_id)}" required placeholder="A000045" class="form-control"{readonly_attr}>
+            </div>
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;">
+                <div class="form-group">
+                    <label for="prog_lang">{"Langage" if is_fr else "Language"}</label>
+                    <select id="prog_lang" name="prog_lang" class="form-control">
+                        {"".join(lang_options)}
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label for="code_type">{"Type de code" if is_fr else "Code type"}</label>
+                    <select id="code_type" name="code_type" class="form-control">
+                        <option value="nth_term"{sel_nth}>{"Définition du n-ième terme" if is_fr else "n-th term definition"}</option>
+                        <option value="sequence_elements"{sel_elems}>{"Calcul d'éléments de la suite" if is_fr else "Sequence elements generator"}</option>
+                    </select>
+                </div>
+            </div>
+            <div class="form-group">
+                <label for="definition_code">{"Code source" if is_fr else "Source code"}</label>
+                <textarea id="definition_code" name="definition_code" required class="form-control form-control-code">{html.escape(definition_code)}</textarea>
+            </div>
+            <div class="form-group">
+                <label for="description">{"Description (optionnelle)" if is_fr else "Description (optional)"}</label>
+                <input type="text" id="description" name="description" value="{html.escape(description)}" class="form-control">
+            </div>
+            <div style="display: flex; gap: 0.75rem; align-items: center;">
+                <button type="submit" class="btn-primary">{html.escape(submit_label)}</button>
+                <a href="{html.escape(cancel_url)}" class="btn-secondary">{"Annuler" if is_fr else "Cancel"}</a>
+            </div>
+        </form>
+    </div>
+    """
+    return HTMLResponse(content=render_page(heading, content, lang=lang, request=request))
+
+
+@app.get("/edit/{seq_id}")
+def edit_sequence_redirect(seq_id: str):
+    sid = normalize_seq_id(seq_id)
+    return RedirectResponse(url=f"/programs/new?seq_id={urllib.parse.quote(sid)}", status_code=303)
+
+
+@app.get("/programs/new", response_class=HTMLResponse)
+def new_program_page(request: Request, seq_id: str = "", language: str = None):
+    lang = resolve_language(request, language)
+    current_user = get_current_user_from_request(request)
+    if not current_user:
+        next_path = f"/programs/new?seq_id={urllib.parse.quote(seq_id)}" if seq_id else "/programs/new"
+        return RedirectResponse(url=f"/login?next={urllib.parse.quote(next_path)}", status_code=303)
+
+    sid = normalize_seq_id(seq_id) if seq_id else ""
+    cancel_url = "/author/" + urllib.parse.quote(current_user["username"], safe="")
+    heading = "Ajouter un programme" if lang == "fr" else "Add a program"
+    submit_label = "Enregistrer le programme" if lang == "fr" else "Save program"
+    return _render_program_form(
+        lang, request, "/programs/new", heading, submit_label,
+        seq_id=sid, cancel_url=cancel_url,
+    )
+
+
+@app.post("/programs/new", response_class=HTMLResponse)
+def create_program_submit(
+    request: Request,
+    sequence_id: str = Form(...),
+    prog_lang: str = Form("python"),
+    code_type: str = Form(""),
+    definition_code: str = Form(...),
+    description: str = Form(""),
+    language: str = None,
+):
+    lang = resolve_language(request, language)
+    current_user = get_current_user_from_request(request)
+    if not current_user:
+        return RedirectResponse(url="/login?next=/programs/new", status_code=303)
+
+    sid = normalize_seq_id(sequence_id)
+    clean_code = definition_code.strip()
+    norm_lang = (prog_lang or "python").strip().lower()
+    cancel_url = "/author/" + urllib.parse.quote(current_user["username"], safe="")
+    heading = "Ajouter un programme" if lang == "fr" else "Add a program"
+    submit_label = "Enregistrer le programme" if lang == "fr" else "Save program"
+
+    if not re.match(r"^A\d{6}$", sid):
+        err = "Identifiant de suite invalide (format attendu : A000045)." if lang == "fr" else "Invalid sequence ID (expected format: A000045)."
+        return _render_program_form(
+            lang, request, "/programs/new", heading, submit_label,
+            seq_id=sequence_id, prog_lang=norm_lang, code_type=code_type,
+            definition_code=definition_code, description=description, error=err, cancel_url=cancel_url,
+        )
+    if not clean_code:
+        err = "Le code source ne peut pas être vide." if lang == "fr" else "Source code cannot be empty."
+        return _render_program_form(
+            lang, request, "/programs/new", heading, submit_label,
+            seq_id=sid, prog_lang=norm_lang, code_type=code_type,
+            definition_code=definition_code, description=description, error=err, cancel_url=cancel_url,
+        )
+
+    final_type = code_type if code_type in ("nth_term", "sequence_elements") else classify_code_type(clean_code, norm_lang)
+    today_str = datetime.date.today().strftime("%b %d %Y")
+
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        if not cur.execute("SELECT 1 FROM sequences WHERE id = ?", (sid,)).fetchone():
+            cur.execute("INSERT INTO sequences (id, name) VALUES (?, '')", (sid,))
+        cur.execute(
+            """
+            INSERT INTO implementations (
+                sequence_id, user_id, status, language, author, code_date, code_type,
+                definition_code, description, test_status
+            ) VALUES (?, ?, 'approved', ?, ?, ?, ?, ?, ?, 'untested')
+            """,
+            (sid, current_user["id"], norm_lang, current_user["username"], today_str, final_type, clean_code, description.strip()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return RedirectResponse(url=cancel_url, status_code=303)
+
+
+@app.get("/programs/{impl_id}/edit", response_class=HTMLResponse)
+def edit_program_page(impl_id: int, request: Request, language: str = None):
+    lang = resolve_language(request, language)
+    current_user = get_current_user_from_request(request)
+    if not current_user:
+        return RedirectResponse(url=f"/login?next=/programs/{impl_id}/edit", status_code=303)
+
+    conn = get_db()
+    try:
+        row = conn.execute(
+            "SELECT id, sequence_id, user_id, language, code_type, definition_code, description FROM implementations WHERE id = ?",
+            (impl_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    if not row:
+        raise HTTPException(status_code=404, detail="Program not found")
+    if row["user_id"] != current_user["id"]:
+        raise HTTPException(status_code=403, detail="You can only edit your own programs")
+
+    cancel_url = "/author/" + urllib.parse.quote(current_user["username"], safe="")
+    heading = f"Modifier le programme ({row['sequence_id']})" if lang == "fr" else f"Edit program ({row['sequence_id']})"
+    submit_label = "Enregistrer les modifications" if lang == "fr" else "Save changes"
+    return _render_program_form(
+        lang, request, f"/programs/{impl_id}/edit", heading, submit_label,
+        seq_id=row["sequence_id"],
+        prog_lang=(row["language"] or "python").lower(),
+        code_type=row["code_type"] or "nth_term",
+        definition_code=row["definition_code"] or "",
+        description=row["description"] or "",
+        lock_seq_id=True,
+        cancel_url=cancel_url,
+    )
+
+
+@app.post("/programs/{impl_id}/edit", response_class=HTMLResponse)
+def edit_program_submit(
+    impl_id: int,
+    request: Request,
+    sequence_id: str = Form(""),
+    prog_lang: str = Form("python"),
+    code_type: str = Form(""),
+    definition_code: str = Form(...),
+    description: str = Form(""),
+    language: str = None,
+):
+    lang = resolve_language(request, language)
+    current_user = get_current_user_from_request(request)
+    if not current_user:
+        return RedirectResponse(url=f"/login?next=/programs/{impl_id}/edit", status_code=303)
+
+    clean_code = definition_code.strip()
+    norm_lang = (prog_lang or "python").strip().lower()
+    cancel_url = "/author/" + urllib.parse.quote(current_user["username"], safe="")
+
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT id, sequence_id, user_id FROM implementations WHERE id = ?", (impl_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Program not found")
+        if row["user_id"] != current_user["id"]:
+            raise HTTPException(status_code=403, detail="You can only edit your own programs")
+        if not clean_code:
+            heading = f"Modifier le programme ({row['sequence_id']})" if lang == "fr" else f"Edit program ({row['sequence_id']})"
+            submit_label = "Enregistrer les modifications" if lang == "fr" else "Save changes"
+            err = "Le code source ne peut pas être vide." if lang == "fr" else "Source code cannot be empty."
+            return _render_program_form(
+                lang, request, f"/programs/{impl_id}/edit", heading, submit_label,
+                seq_id=row["sequence_id"], prog_lang=norm_lang, code_type=code_type,
+                definition_code=definition_code, description=description, error=err,
+                lock_seq_id=True, cancel_url=cancel_url,
+            )
+
+        final_type = code_type if code_type in ("nth_term", "sequence_elements") else classify_code_type(clean_code, norm_lang)
+        today_str = datetime.date.today().strftime("%b %d %Y")
+        conn.execute(
+            """
+            UPDATE implementations
+            SET language = ?, code_type = ?, definition_code = ?, description = ?, code_date = ?
+            WHERE id = ? AND user_id = ?
+            """,
+            (norm_lang, final_type, clean_code, description.strip(), today_str, impl_id, current_user["id"]),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return RedirectResponse(url=cancel_url, status_code=303)
+
+
+@app.post("/programs/{impl_id}/delete")
+def delete_program_submit(impl_id: int, request: Request):
+    current_user = get_current_user_from_request(request)
+    if not current_user:
+        return RedirectResponse(url="/login", status_code=303)
+
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT id, user_id FROM implementations WHERE id = ?", (impl_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Program not found")
+        if row["user_id"] != current_user["id"]:
+            raise HTTPException(status_code=403, detail="You can only delete your own programs")
+        conn.execute("UPDATE sequences SET current_implementation_id = NULL WHERE current_implementation_id = ?", (impl_id,))
+        conn.execute("DELETE FROM implementations WHERE id = ? AND user_id = ?", (impl_id, current_user["id"]))
+        conn.commit()
+    finally:
+        conn.close()
+
+    return RedirectResponse(url="/author/" + urllib.parse.quote(current_user["username"], safe=""), status_code=303)
+
+
 @app.get("/author/{author_name:path}", response_class=HTMLResponse)
 def author_page(author_name: str, request: Request = None, language: str = None):
     """
-    Affiche la page d'un auteur de code :
-    - Liste des codes dont il est l'auteur (avec lien vers chaque suite, langage, date, type)
+    Affiche la page personnelle d'un auteur de code :
+    - Contenu personnel en Markdown (modifiable par l'utilisateur connecté s'il s'agit de sa page)
+    - Liste des codes dont il est l'auteur (avec ajout / édition / suppression pour le propriétaire)
     - Lien vers sa page utilisateur sur l'OEIS original (https://oeis.org/wiki/User:...)
     """
     lang = resolve_language(request, language)
@@ -2224,8 +3168,10 @@ def author_page(author_name: str, request: Request = None, language: str = None)
     if not clean_author:
         raise HTTPException(status_code=404, detail="Author not found")
 
+    current_user = get_current_user_from_request(request)
     conn = get_db()
     rows = []
+    profile_user = None
     try:
         cur = conn.cursor()
         impl_cols = {r[1] for r in cur.execute("PRAGMA table_info(implementations)").fetchall()}
@@ -2237,6 +3183,16 @@ def author_page(author_name: str, request: Request = None, language: str = None)
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'"
         ).fetchone() is not None
 
+        if has_users:
+            user_cols = {r[1] for r in cur.execute("PRAGMA table_info(users)").fetchall()}
+            bio_expr = "COALESCE(bio_markdown, '') AS bio_markdown" if "bio_markdown" in user_cols else "'' AS bio_markdown"
+            u_row = cur.execute(
+                f"SELECT id, username, {bio_expr} FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1",
+                (clean_author,),
+            ).fetchone()
+            if u_row:
+                profile_user = {"id": u_row["id"], "username": u_row["username"], "bio_markdown": u_row["bio_markdown"]}
+
         code_type_expr = "i.code_type" if "code_type" in impl_cols else "NULL AS code_type"
         code_date_expr = "i.code_date" if "code_date" in impl_cols else "NULL AS code_date"
         lang_expr = "i.language" if "language" in impl_cols else "'python' AS language"
@@ -2245,7 +3201,7 @@ def author_page(author_name: str, request: Request = None, language: str = None)
         if has_users and "author" in impl_cols:
             rows = cur.execute(
                 f"""
-                SELECT i.sequence_id, s.name AS seq_name, {lang_expr}, {author_expr}, {code_date_expr},
+                SELECT i.id AS impl_id, i.user_id, i.sequence_id, s.name AS seq_name, {lang_expr}, {author_expr}, {code_date_expr},
                        {code_type_expr}, i.definition_code, u.username
                 FROM implementations i
                 LEFT JOIN users u ON i.user_id = u.id
@@ -2258,7 +3214,7 @@ def author_page(author_name: str, request: Request = None, language: str = None)
         elif "author" in impl_cols:
             rows = cur.execute(
                 f"""
-                SELECT i.sequence_id, s.name AS seq_name, {lang_expr}, {author_expr}, {code_date_expr},
+                SELECT i.id AS impl_id, i.user_id, i.sequence_id, s.name AS seq_name, {lang_expr}, {author_expr}, {code_date_expr},
                        {code_type_expr}, i.definition_code, NULL AS username
                 FROM implementations i
                 LEFT JOIN sequences s ON i.sequence_id = s.id
@@ -2276,7 +3232,7 @@ def author_page(author_name: str, request: Request = None, language: str = None)
     # Déduplication par (sequence_id, language, definition_code)
     unique_impls = []
     seen_keys: set[tuple[str, str, str]] = set()
-    display_name = clean_author
+    display_name = profile_user["username"] if profile_user else clean_author
     for r in rows:
         sid = r["sequence_id"]
         prog_lang = (r["language"] or "python").strip().lower()
@@ -2285,11 +3241,14 @@ def author_page(author_name: str, request: Request = None, language: str = None)
         if key in seen_keys:
             continue
         seen_keys.add(key)
-        if r["author"]:
-            display_name = r["author"]
-        elif r["username"]:
-            display_name = r["username"]
+        if not profile_user:
+            if r["author"]:
+                display_name = r["author"]
+            elif r["username"]:
+                display_name = r["username"]
         unique_impls.append({
+            "impl_id": r["impl_id"],
+            "user_id": r["user_id"],
             "sequence_id": sid,
             "seq_name": r["seq_name"] or "",
             "language": prog_lang,
@@ -2298,15 +3257,31 @@ def author_page(author_name: str, request: Request = None, language: str = None)
             "definition_code": code_str,
         })
 
+    is_owner = bool(current_user and profile_user and current_user["id"] == profile_user["id"])
+    bio_md = (profile_user["bio_markdown"] if profile_user else "") or ""
+    oeis_fallback_md = None
+    if not bio_md.strip():
+        oeis_fallback_md = fetch_oeis_user_wiki_markdown(display_name)
+    effective_bio_md = bio_md if bio_md.strip() else (oeis_fallback_md or "")
+    bio_html = _render_safe_user_markdown(effective_bio_md)
+    showing_oeis_fallback = bool(not bio_md.strip() and oeis_fallback_md)
+
     user_slug = "_".join(display_name.strip().split())
     oeis_user_url = f"https://oeis.org/wiki/User:{urllib.parse.quote(user_slug, safe='._-')}"
 
     seq_count = len({item["sequence_id"] for item in unique_impls})
     code_count = len(unique_impls)
-    if lang == "fr":
+    is_fr = lang == "fr"
+    if is_fr:
         stats_text = f"{code_count} code(s) sur {seq_count} suite(s)"
         oeis_link_label = "Page OEIS originale"
         empty_msg = "Aucun code enregistré dans la base locale pour cet auteur."
+        add_prog_label = "+ Ajouter un programme"
+        edit_prog_label = "Modifier"
+        delete_prog_label = "Supprimer"
+        bio_edit_title = "Modifier ma page personnelle (Markdown)"
+        bio_save_label = "Enregistrer la page personnelle"
+        bio_placeholder = "Présentez-vous en Markdown (liens, formules, projets OEIS...)..."
         type_labels = {
             "sequence_elements": "éléments de la suite",
             "nth_term": "n-ième terme",
@@ -2315,10 +3290,54 @@ def author_page(author_name: str, request: Request = None, language: str = None)
         stats_text = f"{code_count} program(s) across {seq_count} sequence(s)"
         oeis_link_label = "Original OEIS page"
         empty_msg = "No code implementations recorded in the local database for this author."
+        add_prog_label = "+ Add program"
+        edit_prog_label = "Edit"
+        delete_prog_label = "Delete"
+        bio_edit_title = "Edit my personal page (Markdown)"
+        bio_save_label = "Save personal page"
+        bio_placeholder = "Write about yourself in Markdown (links, notes, OEIS projects...)..."
         type_labels = {
             "sequence_elements": "sequence elements",
             "nth_term": "n-th term",
         }
+
+    bio_section_html = ""
+    if bio_html or is_owner:
+        oeis_banner_html = ""
+        if showing_oeis_fallback:
+            source_note = (
+                f'Contenu issu de <a href="{oeis_user_url}" target="_blank" rel="noopener">oeis.org/wiki/User:{html.escape(user_slug)}</a>'
+                if is_fr else
+                f'Content from <a href="{oeis_user_url}" target="_blank" rel="noopener">oeis.org/wiki/User:{html.escape(user_slug)}</a>'
+            )
+            copy_btn_html = ""
+            if is_owner:
+                copy_btn_html = (
+                    '<form method="POST" action="/profile/bio/copy-oeis" style="display:inline;margin:0;">'
+                    '<button type="submit" class="btn-secondary">&#128203; copy from OEIS.org</button>'
+                    '</form>'
+                )
+            oeis_banner_html = (
+                f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;'
+                f'margin-bottom:0.75rem;padding-bottom:0.5rem;border-bottom:1px solid var(--border-color);font-size:0.84rem;color:var(--text-muted);">'
+                f'<span>&#127760; {source_note}</span>{copy_btn_html}</div>'
+            )
+        rendered_bio_block = f'{oeis_banner_html}<div class="markdown-body">{bio_html}</div>' if bio_html else ""
+        editor_block = ""
+        if is_owner:
+            open_attr = " open" if not bio_html else ""
+            editor_block = f"""
+            <details style="margin-top: {'1rem' if bio_html else '0'};"{open_attr}>
+                <summary style="cursor: pointer; font-weight: 600; color: var(--oeis-blue);">&#9998; {html.escape(bio_edit_title)}</summary>
+                <form method="POST" action="/profile/bio" style="margin-top: 0.75rem;">
+                    <div class="form-group">
+                        <textarea name="bio_markdown" rows="6" placeholder="{html.escape(bio_placeholder)}" class="form-control">{html.escape(bio_md)}</textarea>
+                    </div>
+                    <button type="submit" class="btn-primary">{html.escape(bio_save_label)}</button>
+                </form>
+            </details>
+            """
+        bio_section_html = f'<div class="author-bio-card">{rendered_bio_block}{editor_block}</div>'
 
     cards_html: list[str] = []
     for item in unique_impls:
@@ -2331,6 +3350,17 @@ def author_page(author_name: str, request: Request = None, language: str = None)
         if item["code_date"]:
             badges.append(f'<span class="code-date-badge">&#128197; {html.escape(item["code_date"])}</span>')
         highlighted = highlight_code_block(item["definition_code"], item["language"])
+        owner_actions = ""
+        if is_owner and item["user_id"] == current_user["id"]:
+            confirm_msg = "Supprimer ce programme ?" if is_fr else "Delete this program?"
+            owner_actions = (
+                f'<div class="author-code-actions">'
+                f'<a href="/programs/{item["impl_id"]}/edit" class="btn-secondary">&#9998; {html.escape(edit_prog_label)}</a>'
+                f'<form method="POST" action="/programs/{item["impl_id"]}/delete" style="display:inline;margin:0;" onsubmit="return confirm({json.dumps(confirm_msg)});">'
+                f'<button type="submit" class="btn-danger">&#128465; {html.escape(delete_prog_label)}</button>'
+                f'</form>'
+                f'</div>'
+            )
         cards_html.append(
             f'<div class="author-code-card">'
             f'<div class="author-code-header">'
@@ -2338,10 +3368,12 @@ def author_page(author_name: str, request: Request = None, language: str = None)
             f'<div class="author-code-badges">{"".join(badges)}</div>'
             f'</div>'
             f'{highlighted}'
+            f'{owner_actions}'
             f'</div>'
         )
 
     body_list = "".join(cards_html) if cards_html else f'<div class="sequence-card"><p>{html.escape(empty_msg)}</p></div>'
+    add_btn_html = f'<a href="/programs/new" class="btn-primary">{html.escape(add_prog_label)}</a>' if is_owner else ""
 
     content = f"""
     <div class="author-header-card">
@@ -2349,10 +3381,14 @@ def author_page(author_name: str, request: Request = None, language: str = None)
             <h1>&#128100; {html.escape(display_name)}</h1>
             <div class="author-stats">{html.escape(stats_text)}</div>
         </div>
-        <a href="{oeis_user_url}" target="_blank" rel="noopener" class="author-oeis-link">
-            &#127760; {html.escape(oeis_link_label)}
-        </a>
+        <div class="author-actions-bar">
+            {add_btn_html}
+            <a href="{oeis_user_url}" target="_blank" rel="noopener" class="author-oeis-link">
+                &#127760; {html.escape(oeis_link_label)}
+            </a>
+        </div>
     </div>
+    {bio_section_html}
     {body_list}
     """
 

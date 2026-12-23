@@ -323,9 +323,24 @@ def ensure_db_schema(conn) -> None:
                     email VARCHAR(150) UNIQUE NOT NULL,
                     password_hash VARCHAR(255) DEFAULT '',
                     role VARCHAR(20) DEFAULT 'contributor',
+                    bio_markdown TEXT DEFAULT '',
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
+        cursor.execute("PRAGMA table_info(users)")
+        user_cols = {row[1] for row in cursor.fetchall()}
+        if user_cols and "bio_markdown" not in user_cols:
+            cursor.execute("ALTER TABLE users ADD COLUMN bio_markdown TEXT DEFAULT ''")
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS sessions (
+                token VARCHAR(128) PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                expires_at TIMESTAMP NOT NULL,
+                FOREIGN KEY(user_id) REFERENCES users(id)
+            )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)")
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='sequences'")
         if not cursor.fetchone():
             cursor.execute("""
