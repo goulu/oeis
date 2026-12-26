@@ -813,6 +813,9 @@ def render_page(title: str, content_html: str, query: str = "", seq_id: str = ""
             font-weight: 600;
             color: var(--text-muted);
             cursor: pointer;
+            text-decoration: none;
+            display: inline-flex;
+            align-items: center;
             transition: background 0.15s, color 0.15s;
         }}
         .code-tab-btn:hover {{
@@ -3217,11 +3220,17 @@ def delete_program_submit(impl_id: int, request: Request):
 
 
 @app.get("/author/{author_name:path}", response_class=HTMLResponse)
-def author_page(author_name: str, request: Request = None, language: str = None):
+def author_page(
+    author_name: str,
+    request: Request = None,
+    language: str = None,
+    code_lang: str = None,
+    offset: int = 0,
+):
     """
     Affiche la page personnelle d'un auteur de code :
     - Contenu personnel en Markdown (modifiable par l'utilisateur connecté s'il s'agit de sa page)
-    - Liste des codes dont il est l'auteur (avec ajout / édition / suppression pour le propriétaire)
+    - Programmes rangés par langage (onglets comme sur les pages des séries) et paginés 50 par 50
     - Lien vers sa page utilisateur sur l'OEIS original (https://oeis.org/wiki/User:...)
     """
     lang = resolve_language(request, language)
@@ -3400,11 +3409,98 @@ def author_page(author_name: str, request: Request = None, language: str = None)
             """
         bio_section_html = f'<div class="author-bio-card">{rendered_bio_block}{editor_block}</div>'
 
-    cards_html: list[str] = []
+    # Regroupement par langage (onglets) et pagination 50 par 50
+    page_size = 50
+    offset = max(0, int(offset or 0))
+    author_base_path = "/author/" + urllib.parse.quote(display_name, safe="")
+
+    lang_counts: dict[str, int] = {}
     for item in unique_impls:
+        lk = item["language"]
+        lang_counts[lk] = lang_counts.get(lk, 0) + 1
+    ordered_langs = sorted(lang_counts.keys(), key=lambda lk: (-lang_counts[lk], lk))
+    lang_rank = {lk: idx for idx, lk in enumerate(ordered_langs)}
+
+    selected_lang = (code_lang or "").strip().lower()
+    if selected_lang and selected_lang not in lang_counts:
+        selected_lang = ""
+
+    if selected_lang:
+        filtered_impls = [item for item in unique_impls if item["language"] == selected_lang]
+    else:
+        # En mode "Tous", ranger les programmes par langage puis par identifiant de suite
+        filtered_impls = sorted(unique_impls, key=lambda item: (lang_rank.get(item["language"], 999), item["sequence_id"]))
+
+    filtered_total = len(filtered_impls)
+    last_offset = ((filtered_total - 1) // page_size) * page_size if filtered_total > 0 else 0
+    if offset > last_offset:
+        offset = last_offset
+    page_impls = filtered_impls[offset:offset + page_size]
+    start_idx = offset + 1 if page_impls else 0
+    end_idx = offset + len(page_impls)
+
+    def _author_url(target_lang: str = "", target_offset: int = 0) -> str:
+        params = []
+        if target_lang:
+            params.append(f"code_lang={urllib.parse.quote(target_lang, safe='')}")
+        if target_offset > 0:
+            params.append(f"offset={target_offset}")
+        if lang != "en":
+            params.append(f"language={LANGUAGE_URL_PARAM[lang]}")
+        return author_base_path + ("?" + "&".join(params) if params else "")
+
+    lang_display_map = dict(SUPPORTED_PROGRAM_LANGUAGES)
+
+    def _lang_label(lk: str) -> str:
+        return lang_display_map.get(lk, lk.capitalize())
+
+    pagination_html = ""
+    if filtered_total > page_size:
+        prev_offset = max(0, offset - page_size)
+        next_offset = min(last_offset, offset + page_size)
+        has_prev = offset > 0
+        has_next = (offset + page_size) < filtered_total
+
+        first_btn = (
+            f'<a href="{_author_url(selected_lang, 0)}" class="page-btn" title="1–{min(page_size, filtered_total)}">&#171;</a>'
+            if has_prev else '<span class="page-btn disabled">&#171;</span>'
+        )
+        prev_btn = (
+            f'<a href="{_author_url(selected_lang, prev_offset)}" class="page-btn" title="-{page_size}">&#8249;</a>'
+            if has_prev else '<span class="page-btn disabled">&#8249;</span>'
+        )
+        next_btn = (
+            f'<a href="{_author_url(selected_lang, next_offset)}" class="page-btn" title="+{page_size}">&#8250;</a>'
+            if has_next else '<span class="page-btn disabled">&#8250;</span>'
+        )
+        last_btn = (
+            f'<a href="{_author_url(selected_lang, last_offset)}" class="page-btn" title="{last_offset + 1}–{filtered_total}">&#187;</a>'
+            if has_next else '<span class="page-btn disabled">&#187;</span>'
+        )
+        pagination_html = (
+            f'<nav class="seq-pagination" aria-label="Pagination">'
+            f'{first_btn}{prev_btn}'
+            f'<span class="page-range"><strong>{start_idx}–{end_idx}</strong> / {filtered_total}</span>'
+            f'{next_btn}{last_btn}'
+            f'</nav>'
+        )
+
+    cards_html: list[str] = []
+    current_group_lang = None
+    show_group_headings = not selected_lang and len(ordered_langs) > 1
+    for item in page_impls:
+        if show_group_headings and item["language"] != current_group_lang:
+            current_group_lang = item["language"]
+            grp_count = lang_counts[current_group_lang]
+            cards_html.append(
+                f'<h3 style="color: var(--oeis-blue); font-size: 1.05rem; margin: 1rem 0 0.6rem 0; '
+                f'padding-bottom: 0.3rem; border-bottom: 1px solid var(--border-color);">'
+                f'{html.escape(_lang_label(current_group_lang))} '
+                f'<span style="color: var(--text-muted); font-weight: 400; font-size: 0.85rem;">({grp_count})</span></h3>'
+            )
         sid = item["sequence_id"]
         seq_name_html = f'<span class="author-seq-name">— {html.escape(item["seq_name"])}</span>' if item["seq_name"] else ""
-        badges = [f'<span class="author-lang-badge">{html.escape(item["language"])}</span>']
+        badges = [f'<span class="author-lang-badge">{html.escape(_lang_label(item["language"]))}</span>']
         if item["code_type"]:
             type_label = type_labels.get(item["code_type"], item["code_type"])
             badges.append(f'<span class="author-type-badge">{html.escape(type_label)}</span>')
@@ -3433,7 +3529,28 @@ def author_page(author_name: str, request: Request = None, language: str = None)
             f'</div>'
         )
 
-    body_list = "".join(cards_html) if cards_html else f'<div class="sequence-card"><p>{html.escape(empty_msg)}</p></div>'
+    if unique_impls:
+        all_label = "Tous" if is_fr else "All"
+        tab_links = [
+            f'<a href="{_author_url("", 0)}" class="code-tab-btn{" active" if not selected_lang else ""}">'
+            f'{all_label} ({code_count})</a>'
+        ]
+        for lk in ordered_langs:
+            active_cls = " active" if selected_lang == lk else ""
+            tab_links.append(
+                f'<a href="{_author_url(lk, 0)}" class="code-tab-btn{active_cls}">'
+                f'{html.escape(_lang_label(lk))} ({lang_counts[lk]})</a>'
+            )
+        top_pager = f'<div style="display: flex; justify-content: flex-end; margin-bottom: 0.75rem;">{pagination_html}</div>' if pagination_html else ""
+        bottom_pager = f'<div style="display: flex; justify-content: flex-end; margin-top: 0.75rem;">{pagination_html}</div>' if pagination_html else ""
+        body_list = (
+            f'<div class="code-tabs-card">'
+            f'<div class="code-tabs-nav">{"".join(tab_links)}</div>'
+            f'<div style="padding: 1rem;">{top_pager}{"".join(cards_html)}{bottom_pager}</div>'
+            f'</div>'
+        )
+    else:
+        body_list = f'<div class="sequence-card"><p>{html.escape(empty_msg)}</p></div>'
     add_btn_html = f'<a href="/programs/new" class="btn-primary">{html.escape(add_prog_label)}</a>' if is_owner else ""
 
     content = f"""

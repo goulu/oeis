@@ -704,6 +704,65 @@ class TestServerSequenceFlow(unittest.TestCase):
             html_small = resp_small.body.decode("utf-8")
             self.assertNotIn('class="seq-pagination"', html_small)
 
+    def test_author_page_language_tabs_and_pagination(self):
+        import tempfile
+        from unittest.mock import patch
+        import src.server as srv
+
+        orig_db = srv.DB_PATH
+        orig_init = srv._SCHEMA_INITIALIZED
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                srv.DB_PATH = os.path.join(tmp_dir, "test_author_pag.db")
+                srv._SCHEMA_INITIALIZED = False
+                conn = srv.get_db()
+                cur = conn.cursor()
+                cur.execute(
+                    "INSERT INTO users (username, email, password_hash, role) VALUES ('Robert Israel', 'ri@oeis.local', 'x', 'contributor')"
+                )
+                uid = cur.lastrowid
+                # 60 Maple programs + 15 Python programs
+                for i in range(1, 61):
+                    sid = f"A{i:06d}"
+                    cur.execute("INSERT OR IGNORE INTO sequences (id, name) VALUES (?, ?)", (sid, f"Seq {i}"))
+                    cur.execute(
+                        "INSERT INTO implementations (sequence_id, user_id, status, language, author, definition_code) VALUES (?, ?, 'approved', 'maple', 'Robert Israel', ?)",
+                        (sid, uid, f"f := n -> n + {i};"),
+                    )
+                for i in range(61, 76):
+                    sid = f"A{i:06d}"
+                    cur.execute("INSERT OR IGNORE INTO sequences (id, name) VALUES (?, ?)", (sid, f"Seq {i}"))
+                    cur.execute(
+                        "INSERT INTO implementations (sequence_id, user_id, status, language, author, definition_code) VALUES (?, ?, 'approved', 'python', 'Robert Israel', ?)",
+                        (sid, uid, f"def a(n): return n + {i}"),
+                    )
+                conn.commit()
+                conn.close()
+
+                with patch.object(srv, "fetch_oeis_user_wiki_markdown", return_value=None):
+                    # 1. Default view: All (75), paginated 1-50
+                    html_all = srv.author_page("Robert Israel", language="fr", offset=0).body.decode("utf-8")
+                    self.assertIn("Tous (75)", html_all)
+                    self.assertIn("Maple (60)", html_all)
+                    self.assertIn("Python (15)", html_all)
+                    self.assertEqual(html_all.count('class="author-code-card"'), 50)
+                    self.assertIn("<strong>1–50</strong> / 75", html_all)
+                    self.assertIn('offset=50', html_all)
+
+                    # 2. Maple tab, page 2 (offset=50): 10 programs (51-60 / 60)
+                    html_maple2 = srv.author_page("Robert Israel", language="en", code_lang="maple", offset=50).body.decode("utf-8")
+                    self.assertEqual(html_maple2.count('class="author-code-card"'), 10)
+                    self.assertIn("<strong>51–60</strong> / 60", html_maple2)
+                    self.assertIn('href="/author/Robert%20Israel?code_lang=maple"', html_maple2)
+
+                    # 3. Python tab (15 programs <= 50): all 15 shown, no pagination
+                    html_py = srv.author_page("Robert Israel", language="en", code_lang="python", offset=0).body.decode("utf-8")
+                    self.assertEqual(html_py.count('class="author-code-card"'), 15)
+                    self.assertNotIn('class="seq-pagination"', html_py)
+        finally:
+            srv.DB_PATH = orig_db
+            srv._SCHEMA_INITIALIZED = orig_init
+
 
 if __name__ == "__main__":
     unittest.main()
