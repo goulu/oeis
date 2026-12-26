@@ -24,6 +24,7 @@ from src.markdown_generator import (
     classify_code_type,
     get_or_create_author_user,
     extract_programs_from_seq_data,
+    migrate_seq_implementations,
 )
 
 SAMPLE_SEQ_CONTENT = """%I A000003 M0196 N0073 #95 May 07 2026 17:55:20
@@ -403,6 +404,55 @@ class TestMarkdownGenerator(unittest.TestCase):
         self.assertEqual(cursor.fetchone()[0], 4)
         cursor.execute("SELECT COUNT(*) FROM users")
         self.assertEqual(cursor.fetchone()[0], 5)
+
+    def test_author_attribution_ignores_after_inspiration_comment(self):
+        py_code = (
+            "from functools import cache\n"
+            "@cache\n"
+            "def b(n, i):\n"
+            "  # Code after _Alois P. Heinz_\n"
+            "  return 1 if n == 0 else 0\n"
+            "print([b(n, n) for n in range(1, 20)]) # _Darío G. Clavijo_, Nov 30 2023"
+        )
+        author, date_str = extract_author_and_date(py_code, "python")
+        self.assertEqual(author, "Darío G. Clavijo")
+        self.assertEqual(date_str, "Nov 30 2023")
+
+        py_code2 = (
+            "# after _Alois P. Heinz_\n"
+            "def a(n): return n\n"
+            "# _Peter Luschny_, Jun 09 2023"
+        )
+        author2, date_str2 = extract_author_and_date(py_code2, "python")
+        self.assertEqual(author2, "Peter Luschny")
+        self.assertEqual(date_str2, "Jun 09 2023")
+
+        # Verify migrate_seq_implementations fixes stale commented rows in DB
+        conn = sqlite3.connect(":memory:")
+        sync_sequence_to_db({"id": "A033461", "name": "Test", "terms": ["1", "2"]}, conn=conn)
+        cur = conn.cursor()
+        alois_uid = get_or_create_author_user(conn, "Alois P. Heinz")
+        cur.execute(
+            """
+            INSERT INTO implementations (sequence_id, user_id, status, language, author, definition_code, description)
+            VALUES ('A033461', ?, 'approved', 'python', 'Alois P. Heinz', ?, 'Python program from .seq')
+            """,
+            (alois_uid, py_code),
+        )
+        conn.commit()
+
+        updated, deleted = migrate_seq_implementations(conn)
+        self.assertEqual(updated, 1)
+        self.assertEqual(deleted, 0)
+        row = cur.execute(
+            "SELECT i.author, i.code_date, i.definition_code, u.username "
+            "FROM implementations i JOIN users u ON i.user_id = u.id WHERE i.sequence_id = 'A033461'"
+        ).fetchone()
+        self.assertEqual(row[0], "Darío G. Clavijo")
+        self.assertEqual(row[1], "Nov 30 2023")
+        self.assertNotIn("Alois P. Heinz", row[2])
+        self.assertNotIn("Darío G. Clavijo", row[2])
+        self.assertEqual(row[3], "Darío G. Clavijo")
 
 
 if __name__ == "__main__":

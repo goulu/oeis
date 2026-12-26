@@ -69,8 +69,8 @@ jobs:
             echo "==> Mise à jour des dépendances Python"
             sudo -u oeis "$APP_DIR/.venv/bin/pip" install --quiet -r "$APP_DIR/requirements.txt"
 
-            echo "==> Vérification du schéma SQLite (oeis.db)"
-            sudo -u oeis "$APP_DIR/.venv/bin/python" -c "import sqlite3, sys; sys.path.insert(0, '$APP_DIR/src'); from markdown_generator import ensure_db_schema; conn = sqlite3.connect('$APP_DIR/oeis.db'); ensure_db_schema(conn); conn.close()"
+            echo "==> Vérification du schéma SQLite et migration des programmes .seq (oeis.db)"
+            sudo -u oeis "$APP_DIR/.venv/bin/python" -c "import sqlite3, sys; sys.path.insert(0, '$APP_DIR/src'); from markdown_generator import ensure_db_schema, migrate_seq_implementations; conn = sqlite3.connect('$APP_DIR/oeis.db', timeout=30.0); ensure_db_schema(conn); u, d = migrate_seq_implementations(conn); print(f'Migrated .seq rows: {u} updated, {d} duplicates/empty removed'); conn.close()"
 
             echo "==> Redémarrage de oeis.service"
             sudo systemctl restart oeis.service

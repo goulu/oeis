@@ -586,13 +586,25 @@ def extract_authors_from_text(text: str) -> list[str]:
     return authors
 
 
+_DATE_PATTERN = (
+    r'(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|'
+    r'Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?'
+    r'(?:\s+\d{1,2}(?:st|nd|rd|th)?)?(?:,)?\s+\d{4}'
+    r'|(?:19\d{2}|20\d{2})'
+)
+_DATE_RE = re.compile(r'\b(?:' + _DATE_PATTERN + r')\b', re.IGNORECASE)
+_AFTER_AUTHOR_DATE_RE = re.compile(r'^\s*,?\s*(' + _DATE_PATTERN + r')\b', re.IGNORECASE)
+_INSPIRATION_PREFIX_RE = re.compile(
+    r'(?:\bafter|\bfollowing|\bbased\s+on|\badapted\s+from|\btranslated\s+from|\bconverted\s+from|\binspired\s+by|\bsee\s+also)\s+$',
+    re.IGNORECASE,
+)
+
+
 def extract_author_and_date(code_text: str, language: str = ""):
     """
     Extrait l'auteur principal et la date mentionnés dans les commentaires d'un bloc de code OEIS.
-    Exemples :
-    - /* _Martin Ettl_, Oct 21 2012 */ -> ('Martin Ettl', 'Oct 21 2012')
-    - (* _Harvey P. Dale_, Aug 03 2014 *) -> ('Harvey P. Dale', 'Aug 03 2014')
-    - # _N. J. A. Sloane_, 1991 -> ('N. J. A. Sloane', '1991')
+    Ignore les mentions d'inspiration (ex: '# Code after _Alois P. Heinz_') au profit de la signature
+    réelle du programme (ex: '# _Darío G. Clavijo_, Nov 30 2023').
     """
     _, comments = _split_code_and_comments(code_text, language)
     if comments:
@@ -602,22 +614,42 @@ def extract_author_and_date(code_text: str, language: str = ""):
     else:
         return None, None
 
-    authors = extract_authors_from_text(search_text)
-    author = authors[0] if authors else None
+    candidates = []
+    for m in _AUTHOR_NAME_RE.finditer(search_text):
+        name = m.group(1).strip()
+        if name.lower().startswith("from "):
+            name = name[5:].strip()
+        if not name or name.lower() in _IGNORED_UNDERSCORE_TOKENS:
+            continue
+        prefix = search_text[max(0, m.start() - 35):m.start()]
+        is_inspiration = bool(_INSPIRATION_PREFIX_RE.search(prefix))
+        suffix = search_text[m.end():m.end() + 40]
+        date_m = _AFTER_AUTHOR_DATE_RE.match(suffix)
+        signed_date = date_m.group(1).strip() if date_m else None
+        candidates.append((name, is_inspiration, signed_date))
 
+    author = None
     date_str = None
-    date_match = re.search(
-        r'\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?'
-        r'(?:\s+\d{1,2}(?:st|nd|rd|th)?)?(?:,)?\s+\d{4}\b',
-        search_text,
-        re.IGNORECASE
-    )
-    if date_match:
-        date_str = date_match.group(0).strip()
-    else:
-        year_match = re.search(r'\b(19\d{2}|20\d{2})\b', search_text)
-        if year_match:
-            date_str = year_match.group(1).strip()
+
+    # 1. Priorité au premier auteur signé avec une date qui n'est pas une mention d'inspiration
+    for name, is_insp, s_date in candidates:
+        if not is_insp and s_date:
+            author = name
+            date_str = s_date
+            break
+
+    # 2. Sinon premier auteur non-inspiration (même sans date immédiate)
+    if author is None:
+        for name, is_insp, s_date in candidates:
+            if not is_insp:
+                author = name
+                date_str = s_date
+                break
+
+    if date_str is None:
+        date_match = _DATE_RE.search(search_text)
+        if date_match:
+            date_str = date_match.group(0).strip()
 
     return author, date_str
 
@@ -854,6 +886,67 @@ def extract_programs_from_seq_data(seq_data: dict) -> list[dict]:
     return results
 
 
+def migrate_seq_implementations(conn) -> tuple[int, int]:
+    """
+    Nettoie les programmes '.seq' déjà présents dans la table implementations :
+    - retire les commentaires résiduels de definition_code
+    - ré-extrait le véritable auteur (en ignorant les mentions 'after _Nom_') et la date
+    - crée les comptes utilisateurs manquants et corrige user_id / author / code_type
+    - supprime les doublons (sequence_id, language, definition_code)
+    Retourne (nb_updated, nb_deleted).
+    """
+    ensure_db_schema(conn)
+    cur = conn.cursor()
+    rows = cur.execute(
+        """
+        SELECT id, sequence_id, language, definition_code
+        FROM implementations
+        WHERE COALESCE(description, '') LIKE '%from .seq%'
+        ORDER BY id ASC
+        """
+    ).fetchall()
+
+    updated = 0
+    deleted = 0
+    seen_keys: set[tuple[str, str, str]] = set()
+
+    for impl_id, sid, lang, raw_code in rows:
+        norm_lang = (lang or "python").strip().lower()
+        clean_code, comments = _split_code_and_comments(raw_code or "", norm_lang)
+        if not clean_code.strip():
+            cur.execute("DELETE FROM implementations WHERE id = ?", (impl_id,))
+            deleted += 1
+            continue
+
+        key = (sid, norm_lang, clean_code.strip())
+        if key in seen_keys:
+            cur.execute("DELETE FROM implementations WHERE id = ?", (impl_id,))
+            deleted += 1
+            continue
+        seen_keys.add(key)
+
+        if comments:
+            comments_text = "\n".join(comments)
+            for auth_name in extract_authors_from_text(comments_text):
+                get_or_create_author_user(conn, auth_name)
+            author, code_date = extract_author_and_date(raw_code or "", norm_lang)
+            user_id = get_or_create_author_user(conn, author) if author else 1
+            code_type = classify_code_type(clean_code, norm_lang)
+            cur.execute(
+                """
+                UPDATE implementations
+                SET user_id = ?, author = ?, code_date = COALESCE(?, code_date),
+                    code_type = ?, definition_code = ?
+                WHERE id = ?
+                """,
+                (user_id, author, code_date, code_type, clean_code, impl_id),
+            )
+            updated += 1
+
+    conn.commit()
+    return updated, deleted
+
+
 def sync_sequence_to_db(seq_data: dict, conn=None) -> None:
     """
     Enregistre ou met à jour les informations et les DATA d'une séquence dans SQLite :
@@ -955,8 +1048,16 @@ def sync_sequence_to_db(seq_data: dict, conn=None) -> None:
         except Exception:
             pass
 
-        # 6. Insertion / mise à jour des programmes extraits du .seq dans implementations
+        # 6. Remplacement propre des programmes extraits du .seq dans implementations
         programs_list = extract_programs_from_seq_data(seq_data)
+        if programs_list:
+            cursor.execute(
+                """
+                DELETE FROM implementations
+                WHERE sequence_id = ? AND COALESCE(description, '') LIKE '%from .seq%'
+                """,
+                (sid,),
+            )
         for prog in programs_list:
             code_str = prog['code']
             p_lang = prog['language']
@@ -966,11 +1067,9 @@ def sync_sequence_to_db(seq_data: dict, conn=None) -> None:
             p_type = prog.get('code_type')
 
             # Créer un compte utilisateur avec mot de passe aléatoire pour chaque auteur _Nom_
-            user_id = 1
-            for idx_a, auth_name in enumerate(p_authors):
-                uid = get_or_create_author_user(conn, auth_name)
-                if idx_a == 0:
-                    user_id = uid
+            for auth_name in p_authors:
+                get_or_create_author_user(conn, auth_name)
+            user_id = get_or_create_author_user(conn, p_author) if p_author else 1
 
             cursor.execute("""
                 SELECT id FROM implementations
@@ -981,7 +1080,7 @@ def sync_sequence_to_db(seq_data: dict, conn=None) -> None:
                 cursor.execute("""
                     UPDATE implementations
                     SET user_id = ?,
-                        author = COALESCE(?, author),
+                        author = ?,
                         code_date = COALESCE(?, code_date),
                         code_type = COALESCE(?, code_type)
                     WHERE id = ?

@@ -116,7 +116,7 @@ search_engine = OEISSearchEngine(DB_PATH)
 # - Toute page générée avant cette date (ou avant la dernière modification de create.sql)
 #   est automatiquement regénérée lors de sa première consultation.
 # - Toute page âgée de plus de PAGE_MAX_AGE_DAYS jours (1 mois) est également regénérée.
-PAGE_EXPIRATION_EPOCH = datetime.datetime(2026, 12, 13, 13, 55, 0, tzinfo=datetime.timezone.utc)
+PAGE_EXPIRATION_EPOCH = datetime.datetime(2026, 12, 26, 16, 15, 0, tzinfo=datetime.timezone.utc)
 PAGE_MAX_AGE_DAYS = 30
 _SCHEMA_INITIALIZED = False
 
