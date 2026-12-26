@@ -673,6 +673,37 @@ class TestServerSequenceFlow(unittest.TestCase):
             srv.DB_PATH = orig_db
             srv._SCHEMA_INITIALIZED = orig_init
 
+    def test_search_page_pagination_when_more_than_50_results(self):
+        from unittest.mock import patch
+        import src.server as srv
+
+        fake_all = [
+            {"id": f"A{i:06d}", "name": f"Seq {i}", "terms": "1, 2, 3", "score": 100 - (i % 10), "match_desc": "match"}
+            for i in range(1, 126)
+        ]
+
+        def fake_search_paginated(query_str, limit=50, offset=0):
+            return fake_all[offset:offset + limit], len(fake_all)
+
+        with patch.object(srv.search_engine, "search_paginated", side_effect=fake_search_paginated):
+            resp0 = srv.search_page(q="2027", language="fr", offset=0)
+            html0 = resp0.body.decode("utf-8")
+            self.assertIn('class="seq-pagination"', html0)
+            self.assertIn("<strong>1–50</strong> / 125", html0)
+            self.assertIn('href="/search?q=2027&offset=50&language=french"', html0)
+
+            resp50 = srv.search_page(q="2027", language="en", offset=50)
+            html50 = resp50.body.decode("utf-8")
+            self.assertIn("<strong>51–100</strong> / 125", html50)
+            self.assertIn('href="/search?q=2027"', html50)
+            self.assertIn('href="/search?q=2027&offset=100"', html50)
+
+        # <= 50 results -> no pagination bar
+        with patch.object(srv.search_engine, "search_paginated", return_value=(fake_all[:12], 12)):
+            resp_small = srv.search_page(q="2027", language="fr", offset=0)
+            html_small = resp_small.body.decode("utf-8")
+            self.assertNotIn('class="seq-pagination"', html_small)
+
 
 if __name__ == "__main__":
     unittest.main()

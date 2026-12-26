@@ -1891,8 +1891,8 @@ def hints_page(request: Request = None, language: str = None):
 
 
 @app.get("/search", response_class=HTMLResponse)
-def search_page(q: str = "", language: str = None, request: Request = None):
-    """Recherche conforme à hints.html via OEISSearchEngine avec support i18n."""
+def search_page(q: str = "", language: str = None, offset: int = 0, request: Request = None):
+    """Recherche conforme à hints.html via OEISSearchEngine avec pagination par 50 et support i18n."""
     lang = resolve_language(request, language)
     query = q.strip()
     if not query:
@@ -1905,10 +1905,70 @@ def search_page(q: str = "", language: str = None, request: Request = None):
         redirect_url = f"/{target_sid}?language={LANGUAGE_URL_PARAM[lang]}" if lang != "en" else f"/{target_sid}"
         return RedirectResponse(url=redirect_url)
 
-    # Exécution de la recherche via OEISSearchEngine
-    results = search_engine.search(query, limit=50)
+    page_size = 50
+    offset = max(0, int(offset or 0))
 
-    res_html = f'<div class="sequence-card"><h2>{t("search_results_for", lang, query=query)}</h2>'
+    # Exécution de la recherche paginée via OEISSearchEngine
+    results, total_count = search_engine.search_paginated(query, limit=page_size, offset=offset)
+    last_offset = ((total_count - 1) // page_size) * page_size if total_count > 0 else 0
+    if offset > last_offset:
+        offset = last_offset
+        results, total_count = search_engine.search_paginated(query, limit=page_size, offset=offset)
+
+    start_idx = offset + 1 if results else 0
+    end_idx = offset + len(results)
+
+    pagination_html = ""
+    if total_count > page_size:
+        def _search_page_url(target_offset: int) -> str:
+            params = [f"q={urllib.parse.quote_plus(query)}"]
+            if target_offset > 0:
+                params.append(f"offset={target_offset}")
+            if lang != "en":
+                params.append(f"language={LANGUAGE_URL_PARAM[lang]}")
+            return "/search?" + "&".join(params)
+
+        prev_offset = max(0, offset - page_size)
+        next_offset = min(last_offset, offset + page_size)
+        has_prev = offset > 0
+        has_next = (offset + page_size) < total_count
+
+        first_btn = (
+            f'<a href="{_search_page_url(0)}" class="page-btn" title="1–{min(page_size, total_count)}">&#171;</a>'
+            if has_prev else '<span class="page-btn disabled">&#171;</span>'
+        )
+        prev_btn = (
+            f'<a href="{_search_page_url(prev_offset)}" class="page-btn" title="-{page_size}">&#8249;</a>'
+            if has_prev else '<span class="page-btn disabled">&#8249;</span>'
+        )
+        next_btn = (
+            f'<a href="{_search_page_url(next_offset)}" class="page-btn" title="+{page_size}">&#8250;</a>'
+            if has_next else '<span class="page-btn disabled">&#8250;</span>'
+        )
+        last_btn = (
+            f'<a href="{_search_page_url(last_offset)}" class="page-btn" title="{last_offset + 1}–{total_count}">&#187;</a>'
+            if has_next else '<span class="page-btn disabled">&#187;</span>'
+        )
+        pagination_html = (
+            f'<nav class="seq-pagination" aria-label="Pagination">'
+            f'{first_btn}{prev_btn}'
+            f'<span class="page-range"><strong>{start_idx}–{end_idx}</strong> / {total_count}</span>'
+            f'{next_btn}{last_btn}'
+            f'</nav>'
+        )
+
+    header_right = pagination_html if pagination_html else (
+        f'<span style="color: var(--text-muted); font-size: 0.88rem;">{t("sequences_found", lang, count=total_count)}</span>'
+        if results else ""
+    )
+
+    res_html = (
+        f'<div class="sequence-card">'
+        f'<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.5rem; flex-wrap: wrap; gap: 0.5rem;">'
+        f'<h2 style="color: var(--oeis-blue); font-size: 1.3rem; font-weight: 700; margin: 0;">{t("search_results_for", lang, query=html.escape(query))}</h2>'
+        f'{header_right}'
+        f'</div>'
+    )
     if not results:
         res_html += f"""
         <p style="color: var(--text-muted); margin-top: 1rem;">
@@ -1916,7 +1976,6 @@ def search_page(q: str = "", language: str = None, request: Request = None):
         </p>
         """
     else:
-        res_html += f'<p style="color: var(--text-muted); margin-bottom: 1.5rem;">{t("sequences_found", lang, count=len(results))}:</p>'
         for r in results:
             score = r.get('score', 0)
             score_badge = f'<span style="background: #e0f2fe; color: #0369a1; padding: 0.2rem 0.5rem; border-radius: 4px; font-weight: 700; font-size: 0.8rem; margin-left: 0.5rem;">+{score}</span>'
@@ -1932,6 +1991,8 @@ def search_page(q: str = "", language: str = None, request: Request = None):
                 <div style="font-size: 0.82rem; color: #16a34a; font-weight: 500;">&check; {r.get('match_desc', '')}</div>
             </div>
             """
+        if pagination_html:
+            res_html += f'<div style="display: flex; justify-content: flex-end; margin-top: 0.85rem; padding-top: 0.5rem;">{pagination_html}</div>'
     res_html += '</div>'
     response = HTMLResponse(content=render_page(t("search_results_title", lang, query=query), res_html, query=query, lang=lang, request=request))
     if request and ("language" in request.query_params or "lang" in request.query_params):

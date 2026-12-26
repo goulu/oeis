@@ -96,6 +96,17 @@ class OEISSearchEngine:
         """
         Exécute la recherche et retourne une liste de dictionnaires ordonnée par pertinence.
         """
+        results, _ = self.search_paginated(query_str, limit=limit, offset=0)
+        return results
+
+    def search_paginated(self, query_str: str, limit: int = 50, offset: int = 0) -> Tuple[List[Dict[str, Any]], int]:
+        """
+        Exécute la recherche avec pagination et retourne (page_results, total_count).
+        """
+        limit = max(1, int(limit or 50))
+        offset = max(0, int(offset or 0))
+        fetch_limit = max(2000, offset + limit)
+
         parsed = self.parse_query(query_str)
         conn = self._get_conn()
         cursor = conn.cursor()
@@ -118,23 +129,23 @@ class OEISSearchEngine:
                         'score': 1000,
                         'match_desc': f"Exact identifier {row['id']}"
                     })
-                conn.close()
-                return results
+                total = len(results)
+                return results[offset:offset + limit], total
 
             # 2. Requête par séquence de termes numériques
             if parsed['is_consecutive_seq'] and parsed['numbers']:
-                num_results = self._search_numeric_sequence(cursor, parsed['numbers'], limit)
+                num_results = self._search_numeric_sequence(cursor, parsed['numbers'], fetch_limit)
                 results.extend(num_results)
 
             # 3. Requête avec préfixes (author:, keyword:, etc.)
             if parsed['prefixes']:
-                prefix_results = self._search_prefixes(cursor, parsed['prefixes'], limit)
+                prefix_results = self._search_prefixes(cursor, parsed['prefixes'], fetch_limit)
                 results.extend(prefix_results)
 
             # 4. Requête texte / Fallback FTS5 si aucun résultat ou si termes textuels
             if not results or parsed['tokens']:
                 fts_query = ' '.join(parsed['tokens']) if parsed['tokens'] else parsed['raw']
-                fts_results = self._search_fts(cursor, fts_query, limit)
+                fts_results = self._search_fts(cursor, fts_query, fetch_limit)
                 results.extend(fts_results)
 
             # Dédoublonnage et tri par score décroissant
@@ -146,7 +157,8 @@ class OEISSearchEngine:
                     unique_results.append(r)
 
             unique_results.sort(key=lambda x: x.get('score', 0), reverse=True)
-            return unique_results[:limit]
+            total = len(unique_results)
+            return unique_results[offset:offset + limit], total
         finally:
             conn.close()
 
@@ -182,8 +194,8 @@ class OEISSearchEngine:
             # Chercher les séquences contenant le premier terme
             first_term = pure_ints[0]
             cursor.execute("""
-                SELECT DISTINCT id FROM seq WHERE n = ? LIMIT 100
-            """, (first_term,))
+                SELECT DISTINCT id FROM seq WHERE n = ? LIMIT ?
+            """, (first_term, max(100, limit)))
             for r in cursor.fetchall():
                 sid = f"A{str(r['id']).zfill(6)}"
                 candidate_ids.add(sid)
